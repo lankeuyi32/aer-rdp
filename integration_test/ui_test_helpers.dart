@@ -61,14 +61,14 @@ abstract final class AerKeys {
       ValueKey<String>('command_bar_disconnect');
   static const ValueKey<String> commandBarInputMode =
       ValueKey<String>('command_bar_input_mode');
-  static const ValueKey<String> commandBarKeyboard =
-      ValueKey<String>('command_bar_keyboard');
   static const ValueKey<String> commandBarMute =
       ValueKey<String>('command_bar_mute');
   static const ValueKey<String> commandBarZoomReset =
       ValueKey<String>('command_bar_zoom_reset');
   static const ValueKey<String> specialKeyBar =
       ValueKey<String>('special_key_bar');
+  static const ValueKey<String> specialKeyBarKeyboardToggle =
+      ValueKey<String>('special_key_bar_keyboard_toggle');
 }
 
 Future<void> pumpAerRdpApp(
@@ -241,6 +241,11 @@ Future<void> openCommandBarAndTap(
   }
   expect(find.byKey(buttonKey), findsOneWidget);
   await tester.tap(find.byKey(buttonKey));
+  await tester.pumpAndSettle();
+}
+
+Future<void> toggleSoftKeyboard(WidgetTester tester) async {
+  await tester.tap(find.byKey(AerKeys.specialKeyBarKeyboardToggle));
   await tester.pumpAndSettle();
 }
 

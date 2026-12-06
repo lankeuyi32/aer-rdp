@@ -12,25 +12,28 @@ class CommandBarPill extends StatefulWidget {
     super.key,
     required this.areaSize,
     required this.inputMode,
-    required this.keyboardVisible,
     required this.muted,
     required this.onDisconnect,
     required this.onToggleInputMode,
-    required this.onToggleKeyboard,
     required this.onToggleMute,
     required this.onResetZoom,
     this.safePadding = EdgeInsets.zero,
     this.stretchToFill = false,
+    this.keyboardVisible = false,
+    this.onToggleKeyboard,
   });
 
   final Size areaSize;
   final InputMode inputMode;
-  final bool keyboardVisible;
   final bool muted;
   final VoidCallback onDisconnect;
   final VoidCallback onToggleInputMode;
-  final VoidCallback onToggleKeyboard;
   final VoidCallback onToggleMute;
+
+  // Legacy arguments retained for session callers. The bottom bar owns the keyboard.
+  final bool keyboardVisible;
+  final VoidCallback? onToggleKeyboard;
+
   final VoidCallback onResetZoom;
   final EdgeInsets safePadding;
   final bool stretchToFill;
@@ -292,21 +295,6 @@ class _CommandBarPillState extends State<CommandBarPill> {
                                 ),
                               ),
                               const SizedBox(width: 2),
-                              IconButton(
-                                key: AerKeys.commandBarKeyboard,
-                                icon: Icon(
-                                  widget.keyboardVisible
-                                      ? Icons.keyboard_hide
-                                      : Icons.keyboard,
-                                  size: 20,
-                                  color: widget.keyboardVisible
-                                      ? colorScheme.primary
-                                      : null,
-                                ),
-                                tooltip: widget.keyboardVisible ? '收起键盘' : '呼出键盘',
-                                visualDensity: VisualDensity.compact,
-                                onPressed: widget.onToggleKeyboard,
-                              ),
                               IconButton(
                                 key: AerKeys.commandBarMute,
                                 icon: Icon(

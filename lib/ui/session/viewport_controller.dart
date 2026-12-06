@@ -6,8 +6,10 @@ class ViewportController extends ChangeNotifier {
   ViewportController({
     int remoteWidth = 1280,
     int remoteHeight = 720,
+    bool initialStretch = false,
   })  : _remoteWidth = remoteWidth,
-        _remoteHeight = remoteHeight;
+        _remoteHeight = remoteHeight,
+        _stretchToFill = initialStretch;
 
   static const double minZoom = 1.0;
   static const double maxZoom = 4.0;
@@ -18,7 +20,7 @@ class ViewportController extends ChangeNotifier {
   double _bottomObstruction = 0.0;
   double _zoom = 1.0;
   Offset _panOffset = Offset.zero;
-  bool _stretchToFill = false;
+  bool _stretchToFill;
   double _focusNormY = 1.0;
   bool _hasUserFocusTarget = false;
 

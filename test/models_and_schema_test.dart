@@ -22,6 +22,7 @@ void main() {
           height: 1080,
           scale: 1.5,
           orientationLock: OrientationLock.landscape,
+          stretchToFill: false,
         ),
         audioConfig: const AudioConfig(mode: AudioMode.local),
         inputConfig: const InputConfig(
@@ -50,8 +51,37 @@ void main() {
       expect(parsed.securityMode, SecurityMode.nla);
       expect(parsed.displayConfig.mode, DisplayMode.custom);
       expect(parsed.displayConfig.width, 1920);
+      expect(parsed.displayConfig.stretchToFill, isFalse);
+      expect(parsed.displayConfig, profile.displayConfig);
+      expect(parsed.displayConfig.hashCode, profile.displayConfig.hashCode);
+      expect(parsed.displayConfig.copyWith(), profile.displayConfig);
+      expect(
+        parsed.displayConfig.copyWith(stretchToFill: true),
+        isNot(profile.displayConfig),
+      );
       expect(parsed.inputConfig.swapButtons, isTrue);
       expect(parsed.inputConfig.textInputMode, TextInputMode.unicode);
+    });
+
+    test('rejects non-boolean stretchToFill values when present', () {
+      const profile = ConnectionProfile(id: 'p-1', name: 'PC', host: 'pc');
+      for (final value in <Object?>['false', 0, null]) {
+        final payload = jsonEncode({
+          'version': ProfileBundleV1.currentVersion,
+          'profiles': [
+            {
+              ...profile.toJson(),
+              'displayConfig': {
+                ...profile.displayConfig.toJson(),
+                'stretchToFill': value,
+              },
+            },
+          ],
+        });
+        final result = ProfileValidator.validateBundleJson(payload);
+        expect(result.isValid, isFalse);
+        expect(result.errors.single, contains('displayConfig.stretchToFill'));
+      }
     });
 
     test('rejects forbidden plaintext secret fields', () {
@@ -163,6 +193,7 @@ void main() {
       expect(legacyProfile.displayConfig.targetFps, 60);
       expect(legacyProfile.displayConfig.bandwidthMode, BandwidthMode.balanced);
       expect(legacyProfile.displayConfig.maxBandwidthMbps, 15);
+      expect(legacyProfile.displayConfig.stretchToFill, isTrue);
 
       final customProfile = legacyProfile.copyWith(
         displayConfig: legacyProfile.displayConfig.copyWith(

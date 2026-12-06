@@ -1,0 +1,394 @@
+name: Release iOS App Store IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version increment from the latest iOS release tag
+        type: choice
+        options: [patch, minor, major, none]
+        default: patch
+      version_override:
+        description: Explicit X.Y.Z version (takes precedence over bump)
+        type: string
+        required: false
+      upload_to_asc:
+        description: Validate and upload to App Store Connect
+        type: boolean
+        default: false
+      push_tag:
+        description: Push an ios-vX.Y.Z tag after a successful release
+        type: boolean
+        default: true
+
+# All dispatches share the same release tags and build-number sequence.
+concurrency:
+  group: ios-appstore-release
+  queue: max
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      IOS_BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID || 'dev.aer.aerRdp' }}
+      IPHONEOS_DEPLOYMENT_TARGET: '15.0'
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      create_tag: ${{ steps.version.outputs.create_tag }}
+
+    steps:
+      - name: Checkout the release commit and fetch tags
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Calculate marketing version and build number
+        id: version
+        env:
+          VERSION_BUMP: ${{ inputs.bump }}
+          VERSION_OVERRIDE: ${{ inputs.version_override }}
+          PUSH_TAG: ${{ inputs.push_tag }}
+          IOS_BUILD_BASE: ${{ vars.IOS_BUILD_BASE || 100 }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          semver = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+          tags = subprocess.check_output(["git", "tag", "--list", "ios-v*"], text=True).splitlines()
+          tagged_versions = {tag[5:] for tag in tags if re.fullmatch(semver, tag[5:])}
+          override = os.environ["VERSION_OVERRIDE"]
+          if override:
+              if not re.fullmatch(semver, override):
+                  raise SystemExit("version_override must be X.Y.Z without leading zeroes")
+              version = override
+          else:
+              if tagged_versions:
+                  base_version = max(tuple(map(int, tag.split("."))) for tag in tagged_versions)
+              else:
+                  pubspec = Path("pubspec.yaml").read_text(encoding="utf-8")
+                  match = re.search(rf"^version:[ \t]*{semver}(?:\+[0-9]+)?[ \t]*$", pubspec, re.M)
+                  if not match:
+                      raise SystemExit("pubspec.yaml must contain a version of the form X.Y.Z or X.Y.Z+N")
+                  base_version = tuple(map(int, match.groups()))
+              major, minor, patch = base_version
+              versions = {
+                  "patch": (major, minor, patch + 1),
+                  "minor": (major, minor + 1, 0),
+                  "major": (major + 1, 0, 0),
+                  "none": base_version,
+              }
+              version = ".".join(map(str, versions[os.environ["VERSION_BUMP"]]))
+
+          build_base = os.environ["IOS_BUILD_BASE"]
+          if not re.fullmatch(r"[0-9]+", build_base):
+              raise SystemExit("IOS_BUILD_BASE must be a nonnegative integer")
+          run_number = int(os.environ["GITHUB_RUN_NUMBER"])
+          build_number = f"{int(build_base) + run_number}.{os.environ['GITHUB_RUN_ATTEMPT']}"
+
+          create_tag = os.environ["PUSH_TAG"] == "true" and version not in tagged_versions
+          if os.environ["PUSH_TAG"] == "true" and not create_tag:
+              print(f"ios-v{version} already exists. This build will use the existing release version.")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as outputs:
+              outputs.write(f"version={version}\ncreate_tag={str(create_tag).lower()}\n")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"MARKETING_VERSION={version}\nBUILD_NUMBER={build_number}\n")
+          print(f"Building iOS {version} ({build_number})")
+          PY
+
+      - name: Select the newest installed Xcode
+        run: |
+          xcode=$(python3 - <<'PY'
+          import plistlib
+          from pathlib import Path
+
+          versions = []
+          for app in Path("/Applications").glob("Xcode*.app"):
+              if (app / "Contents/Developer/usr/bin/xcodebuild").is_file():
+                  info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+                  version = tuple(map(int, info["CFBundleShortVersionString"].split(".")))
+                  versions.append((version, app.resolve()))
+          if not versions:
+              raise SystemExit("No Xcode installation found in /Applications")
+          print(max(versions)[1] / "Contents/Developer")
+          PY
+          )
+          sudo xcode-select --switch "$xcode"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-arm64
+
+      - name: Build the Rust FFI static library for iOS arm64
+        run: cargo build --locked --release --target aarch64-apple-ios -p rdp-ffi
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install Flutter and CocoaPods dependencies
+        run: |
+          flutter --version
+          flutter pub get
+          flutter build ios --release --no-codesign --config-only
+          pod install --project-directory=ios
+          gem install --user-install xcodeproj --no-document
+
+      - name: Run Flutter analysis and tests
+        run: |
+          flutter analyze
+          flutter test
+
+      - name: Install the distribution certificate and App Store profile
+        env:
+          APPLE_DISTRIBUTION_P12_BASE64: ${{ secrets.APPLE_DISTRIBUTION_P12_BASE64 }}
+          APPLE_DISTRIBUTION_P12_PASSWORD: ${{ secrets.APPLE_DISTRIBUTION_P12_PASSWORD }}
+          APPLE_APP_STORE_PROFILE_BASE64: ${{ secrets.APPLE_APP_STORE_PROFILE_BASE64 }}
+        run: |
+          : "${APPLE_DISTRIBUTION_P12_BASE64:?Set APPLE_DISTRIBUTION_P12_BASE64}"
+          : "${APPLE_DISTRIBUTION_P12_PASSWORD:?Set APPLE_DISTRIBUTION_P12_PASSWORD}"
+          : "${APPLE_APP_STORE_PROFILE_BASE64:?Set APPLE_APP_STORE_PROFILE_BASE64}"
+          umask 077
+          signing_dir="$RUNNER_TEMP/ios-appstore"
+          mkdir "$signing_dir"
+          printf '%s' "$APPLE_DISTRIBUTION_P12_BASE64" | base64 -D > "$signing_dir/distribution.p12"
+          printf '%s' "$APPLE_APP_STORE_PROFILE_BASE64" | base64 -D > "$signing_dir/app.mobileprovision"
+          security cms -D -i "$signing_dir/app.mobileprovision" -o "$signing_dir/profile.plist"
+
+          python3 - "$signing_dir" <<'PY'
+          import os
+          import plistlib
+          import re
+          import sys
+          import uuid
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          directory = Path(sys.argv[1])
+          profile = plistlib.loads((directory / "profile.plist").read_bytes())
+          profile_uuid = str(uuid.UUID(profile["UUID"])).upper()
+          name = profile["Name"]
+          team, = profile["TeamIdentifier"]
+          bundle_id = os.environ["IOS_BUNDLE_ID"]
+          entitlements = profile["Entitlements"]
+          if not re.fullmatch(r"[A-Z0-9]{10}", team) or not re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", bundle_id):
+              raise SystemExit("Invalid team or bundle identifier")
+          app_ids = {f"{prefix}.{bundle_id}" for prefix in profile["ApplicationIdentifierPrefix"]}
+          if entitlements.get("application-identifier") not in app_ids:
+              raise SystemExit(f"The provisioning profile must match IOS_BUNDLE_ID ({bundle_id})")
+          if entitlements.get("get-task-allow") is not False or "ProvisionedDevices" in profile or profile.get("ProvisionsAllDevices"):
+              raise SystemExit("An App Store distribution provisioning profile is required")
+          if profile["ExpirationDate"].replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc):
+              raise SystemExit("The App Store provisioning profile has expired")
+
+          options = {
+              "method": "app-store-connect",
+              "destination": "export",
+              "teamID": team,
+              "signingStyle": "manual",
+              "signingCertificate": "Apple Distribution",
+              "provisioningProfiles": {bundle_id: profile_uuid},
+              "manageAppVersionAndBuildNumber": False,
+              "uploadSymbols": True,
+          }
+          (directory / "ExportOptions.plist").write_bytes(plistlib.dumps(options))
+          (directory / "profile-uuid").write_text(profile_uuid + "\n", encoding="utf-8")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"IOS_TEAM_ID={team}\nIOS_PROFILE_UUID={profile_uuid}\n")
+          print(f"Using App Store provisioning profile {name!r} ({profile_uuid})")
+          PY
+          plutil -lint "$signing_dir/ExportOptions.plist"
+
+          keychain="$signing_dir/signing.keychain-db"
+          keychain_password=$(openssl rand -hex 32)
+          security list-keychains -d user > "$signing_dir/keychains"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$signing_dir/distribution.p12" -k "$keychain" -P "$APPLE_DISTRIBUTION_P12_PASSWORD" -f pkcs12 -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+          security find-identity -v -p codesigning "$keychain" | grep -F '"Apple Distribution:'
+          previous_keychains=()
+          while IFS='"' read -r _ path _; do
+            [[ -z "$path" ]] || previous_keychains+=("$path")
+          done < "$signing_dir/keychains"
+          security list-keychains -d user -s "$keychain" "${previous_keychains[@]}"
+
+          profile_dir="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+          profile_path="$profile_dir/$(< "$signing_dir/profile-uuid").mobileprovision"
+          mkdir -p "$profile_dir"
+          test ! -e "$profile_path"
+          printf '%s\n' "$profile_path" > "$signing_dir/installed-profile"
+          cp "$signing_dir/app.mobileprovision" "$profile_path"
+          rm "$signing_dir/distribution.p12" "$signing_dir/app.mobileprovision"
+
+      - name: Archive and export the signed App Store IPA
+        run: |
+          # Set manual signing on Runner Release only. Pods and test targets keep their settings.
+          ruby -r xcodeproj <<'RUBY'
+          project = Xcodeproj::Project.open('ios/Runner.xcodeproj')
+          runner = project.targets.find { |target| target.name == 'Runner' }
+          settings = runner.build_configurations.find { |config| config.name == 'Release' }.build_settings
+          settings['PRODUCT_BUNDLE_IDENTIFIER'] = ENV.fetch('IOS_BUNDLE_ID')
+          settings['DEVELOPMENT_TEAM'] = ENV.fetch('IOS_TEAM_ID')
+          settings['CODE_SIGN_STYLE'] = 'Manual'
+          settings['CODE_SIGN_IDENTITY[sdk=iphoneos*]'] = 'Apple Distribution'
+          settings['PROVISIONING_PROFILE_SPECIFIER'] = ENV.fetch('IOS_PROFILE_UUID')
+          project.save
+          RUBY
+          flutter build ipa --release \
+            --build-name "$MARKETING_VERSION" --build-number "$BUILD_NUMBER" \
+            --export-options-plist "$RUNNER_TEMP/ios-appstore/ExportOptions.plist"
+
+      - name: Verify the exported IPA and package dSYMs
+        run: |
+          shopt -s nullglob
+          ipas=(build/ios/ipa/*.ipa)
+          archives=(build/ios/archive/*.xcarchive)
+          if [[ ${#ipas[@]} != 1 || ${#archives[@]} != 1 ]]; then
+            echo 'Expected one exported IPA and one Xcode archive' >&2
+            exit 1
+          fi
+
+          signing_dir="$RUNNER_TEMP/ios-appstore"
+          ditto -x -k "${ipas[0]}" "$signing_dir/exported-ipa"
+          apps=("$signing_dir"/exported-ipa/Payload/*.app)
+          [[ ${#apps[@]} == 1 ]]
+          app=${apps[0]}
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign --display --extract-certificates="$signing_dir/cert-" "$app"
+          security cms -D -i "$app/embedded.mobileprovision" -o "$signing_dir/embedded-profile.plist"
+
+          binary=$(python3 - "$app" "$signing_dir" <<'PY'
+          import os
+          import plistlib
+          import sys
+          from pathlib import Path
+
+          app, directory = map(Path, sys.argv[1:])
+          info = plistlib.loads((app / "Info.plist").read_bytes())
+          for key, variable in {
+              "CFBundleIdentifier": "IOS_BUNDLE_ID",
+              "CFBundleShortVersionString": "MARKETING_VERSION",
+              "CFBundleVersion": "BUILD_NUMBER",
+          }.items():
+              if info.get(key) != os.environ[variable]:
+                  raise SystemExit(f"Unexpected {key}: {info.get(key)!r}; expected {os.environ[variable]!r}")
+          if info.get("ITSAppUsesNonExemptEncryption") is not False:
+              raise SystemExit("The exported app is missing the export compliance declaration")
+          expected_manifest = plistlib.loads(Path("ios/Runner/PrivacyInfo.xcprivacy").read_bytes())
+          if plistlib.loads((app / "PrivacyInfo.xcprivacy").read_bytes()) != expected_manifest:
+              raise SystemExit("The exported app is missing the Runner privacy manifest")
+          embedded_profile = plistlib.loads((directory / "embedded-profile.plist").read_bytes())
+          if embedded_profile != plistlib.loads((directory / "profile.plist").read_bytes()):
+              raise SystemExit("The IPA embeds a different provisioning profile")
+          if (directory / "cert-0").read_bytes() not in embedded_profile["DeveloperCertificates"]:
+              raise SystemExit("The IPA signing certificate is not approved by the embedded profile")
+          print(info["CFBundleExecutable"])
+          PY
+          )
+
+          dsym_dir="${archives[0]}/dSYMs"
+          dsym_binary="$dsym_dir/$(basename "$app").dSYM/Contents/Resources/DWARF/$binary"
+          app_uuids=$(xcrun dwarfdump --uuid "$app/$binary" | awk '{print $2}' | sort)
+          dsym_uuids=$(xcrun dwarfdump --uuid "$dsym_binary" | awk '{print $2}' | sort)
+          if [[ -z "$app_uuids" || "$app_uuids" != "$dsym_uuids" ]]; then
+            echo 'The exported app UUIDs do not match its dSYM' >&2
+            exit 1
+          fi
+
+          artifact_dir=build/ios/appstore-artifacts
+          mkdir -p "$artifact_dir"
+          cp "${ipas[0]}" "$artifact_dir/aer-rdp-$MARKETING_VERSION-$BUILD_NUMBER.ipa"
+          ditto -c -k --keepParent "$dsym_dir" "$artifact_dir/aer-rdp-$MARKETING_VERSION-$BUILD_NUMBER-dSYMs.zip"
+
+      - name: Upload the signed IPA and dSYMs as workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: aer-rdp-ios-${{ env.MARKETING_VERSION }}-${{ env.BUILD_NUMBER }}
+          path: build/ios/appstore-artifacts/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Validate and upload to App Store Connect
+        if: inputs.upload_to_asc
+        env:
+          ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
+          ASC_API_ISSUER_ID: ${{ secrets.ASC_API_ISSUER_ID }}
+          ASC_API_PRIVATE_KEY_BASE64: ${{ secrets.ASC_API_PRIVATE_KEY_BASE64 }}
+        run: |
+          : "${ASC_API_ISSUER_ID:?Set ASC_API_ISSUER_ID}"
+          : "${ASC_API_PRIVATE_KEY_BASE64:?Set ASC_API_PRIVATE_KEY_BASE64}"
+          if [[ ! "$ASC_API_KEY_ID" =~ ^[A-Z0-9]+$ ]]; then
+            echo 'Set ASC_API_KEY_ID to the App Store Connect team key ID' >&2
+            exit 1
+          fi
+          umask 077
+          export API_PRIVATE_KEYS_DIR="$RUNNER_TEMP/ios-appstore/private_keys"
+          mkdir "$API_PRIVATE_KEYS_DIR"
+          printf '%s' "$ASC_API_PRIVATE_KEY_BASE64" | base64 -D > "$API_PRIVATE_KEYS_DIR/AuthKey_${ASC_API_KEY_ID}.p8"
+          ipa="build/ios/appstore-artifacts/aer-rdp-$MARKETING_VERSION-$BUILD_NUMBER.ipa"
+          auth=(--apiKey "$ASC_API_KEY_ID" --apiIssuer "$ASC_API_ISSUER_ID")
+          xcrun altool --validate-app -f "$ipa" -t ios "${auth[@]}"
+          xcrun altool --upload-app -f "$ipa" -t ios "${auth[@]}"
+
+      - name: Clean up signing and App Store Connect credentials
+        if: always()
+        run: |
+          signing_dir="$RUNNER_TEMP/ios-appstore"
+          status=0
+          if [[ -f "$signing_dir/installed-profile" ]]; then
+            rm -f -- "$(< "$signing_dir/installed-profile")" || status=1
+          fi
+          if [[ -f "$signing_dir/keychains" ]]; then
+            previous_keychains=()
+            while IFS='"' read -r _ path _; do
+              [[ -z "$path" ]] || previous_keychains+=("$path")
+            done < "$signing_dir/keychains"
+            security list-keychains -d user -s "${previous_keychains[@]}" || status=1
+          fi
+          if [[ -f "$signing_dir/signing.keychain-db" ]]; then
+            security delete-keychain "$signing_dir/signing.keychain-db" || status=1
+          fi
+          rm -rf -- "$signing_dir" || status=1
+          exit "$status"
+
+  tag:
+    needs: release
+    if: needs.release.outputs.create_tag == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - name: Tag the released commit
+        env:
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          tag="ios-v$RELEASE_VERSION"
+          git tag "$tag" "$GITHUB_SHA"
+          git push origin "refs/tags/$tag"

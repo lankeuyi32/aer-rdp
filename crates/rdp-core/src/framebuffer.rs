@@ -31,11 +31,66 @@ impl DirtyRect {
             h: y1.saturating_sub(y0),
         }
     }
+
+    fn area(self) -> u64 {
+        u64::from(self.w) * u64::from(self.h)
+    }
+}
+
+/// Bounds the backlog while retaining separate regions for sparse updates.
+#[derive(Default)]
+pub(crate) struct DirtyRegions {
+    rects: Vec<DirtyRect>,
+}
+
+impl DirtyRegions {
+    const CAPACITY: usize = 32;
+
+    pub(crate) fn add(&mut self, mut rect: DirtyRect) {
+        let mut index = 0;
+        while index < self.rects.len() {
+            let other = self.rects[index];
+            let union = rect.union(other);
+            if union.area() <= rect.area() + other.area() {
+                rect = union;
+                self.rects.remove(index);
+                // Enlarging the region can make earlier rectangles mergeable.
+                index = 0;
+            } else {
+                index += 1;
+            }
+        }
+        if self.rects.len() < Self::CAPACITY {
+            self.rects.push(rect);
+        } else if let Some(closest) = self
+            .rects
+            .iter_mut()
+            .min_by_key(|other| other.union(rect).area() - other.area())
+        {
+            *closest = closest.union(rect);
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.rects.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.rects.clear();
+    }
+
+    pub(crate) fn as_slice(&self) -> &[DirtyRect] {
+        &self.rects
+    }
 }
 
 /// Clamps an inclusive RDP update rectangle to `[0..width, 0..height)`.
 /// Returns `None` if the rectangle falls completely outside the framebuffer.
-pub fn clamp_inclusive_rect(rect: &InclusiveRectangle, width: u16, height: u16) -> Option<DirtyRect> {
+pub fn clamp_inclusive_rect(
+    rect: &InclusiveRectangle,
+    width: u16,
+    height: u16,
+) -> Option<DirtyRect> {
     if width == 0 || height == 0 || rect.left >= width || rect.top >= height {
         return None;
     }
@@ -124,9 +179,8 @@ impl Framebuffer {
     }
 
     pub fn clamp_rect(&self, rect: &InclusiveRectangle) -> Option<DirtyRect> {
-        // `DecodedImage` / `FastPathProcessor` returns `InclusiveRectangle::empty()` (0, 0, 0, 0)
-        // when an out-of-bounds or empty update is skipped. Do not call `rect.width()`/`height()`
-        // before `clamp_inclusive_rect` checks `right >= left && bottom >= top`.
+        // IronRDP uses (0, 0, 0, 0) for skipped updates and for a 1×1 update at the origin.
+        // Preserve empty-update handling until the decoder can distinguish them.
         if *rect == InclusiveRectangle::empty() {
             return None;
         }
@@ -143,6 +197,8 @@ pub struct PublishedFramebuffer {
     width: u16,
     height: u16,
     rgba: Vec<u8>,
+    ready: bool,
+    pending: DirtyRegions,
 }
 
 impl PublishedFramebuffer {
@@ -153,6 +209,8 @@ impl PublishedFramebuffer {
             width: w,
             height: h,
             rgba: vec![0u8; usize::from(w) * usize::from(h) * 4],
+            ready: false,
+            pending: DirtyRegions::default(),
         }
     }
 
@@ -164,6 +222,8 @@ impl PublishedFramebuffer {
             self.height = h;
             self.rgba.clear();
             self.rgba.resize(usize::from(w) * usize::from(h) * 4, 0);
+            self.ready = false;
+            self.pending.clear();
         }
     }
 
@@ -183,6 +243,57 @@ impl PublishedFramebuffer {
         cert_sha256_hex(&self.rgba)
     }
 
+    /// Publishes a batch atomically and returns the full-frame damage on initial paint or resize.
+    pub(crate) fn publish_from(
+        &mut self,
+        src: &Framebuffer,
+        dirty: &[DirtyRect],
+    ) -> Option<DirtyRect> {
+        debug_assert!(!dirty.is_empty());
+        if !self.ready || self.width != src.width() || self.height != src.height() {
+            let full = DirtyRect {
+                x: 0,
+                y: 0,
+                w: src.width(),
+                h: src.height(),
+            };
+            self.commit_from(src, full);
+            self.ready = true;
+            self.pending.clear();
+            self.pending.add(full);
+            return Some(full);
+        }
+
+        for &rect in dirty {
+            self.commit_from(src, rect);
+            self.pending.add(rect);
+        }
+        None
+    }
+
+    pub(crate) fn take_dirty(&mut self, force_full: bool) -> Option<DirtyRect> {
+        if !self.ready {
+            return None;
+        }
+        let full = DirtyRect {
+            x: 0,
+            y: 0,
+            w: self.width,
+            h: self.height,
+        };
+        if force_full {
+            self.pending.clear();
+            return Some(full);
+        }
+
+        let union = self.pending.rects.drain(..).reduce(DirtyRect::union)?;
+        if union.area() * 5 >= full.area() * 4 {
+            Some(full)
+        } else {
+            Some(union)
+        }
+    }
+
     pub fn commit_from(&mut self, src: &Framebuffer, dirty: DirtyRect) {
         self.commit_rgba_slice(src.width(), src.height(), src.data(), dirty);
     }
@@ -195,8 +306,8 @@ impl PublishedFramebuffer {
         if self.width != fb_w || self.height != fb_h || self.rgba.len() != expected {
             self.width = fb_w;
             self.height = fb_h;
-            self.rgba.resize(expected, 0);
-            self.rgba.copy_from_slice(&src_data[..expected]);
+            self.rgba.clear();
+            self.rgba.extend_from_slice(&src_data[..expected]);
             return;
         }
         if dirty.x >= fb_w || dirty.y >= fb_h || dirty.w == 0 || dirty.h == 0 {
@@ -353,6 +464,90 @@ mod tests {
                 h: 1
             })
         );
+    }
+
+    #[test]
+    fn published_framebuffer_promotes_large_damage_and_replaces_it_on_resize() {
+        let mut source = Framebuffer::new(100, 100);
+        let mut published = PublishedFramebuffer::new(100, 100);
+        let top_left = DirtyRect {
+            x: 0,
+            y: 0,
+            w: 2,
+            h: 2,
+        };
+        let bottom_right = DirtyRect {
+            x: 78,
+            y: 98,
+            w: 2,
+            h: 2,
+        };
+        let full = DirtyRect {
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 100,
+        };
+
+        assert_eq!(published.take_dirty(true), None);
+        published.publish_from(&source, &[top_left]);
+        assert_eq!(published.take_dirty(false), Some(full));
+
+        // The bounding union of these sparse regions covers exactly 80%.
+        published.publish_from(&source, &[top_left, bottom_right]);
+        assert_eq!(published.take_dirty(false), Some(full));
+        assert_eq!(published.take_dirty(false), None);
+
+        published.publish_from(&source, &[bottom_right]);
+        source.resize(80, 60);
+        assert_eq!((published.width(), published.height()), (100, 100));
+        assert_eq!(published.take_dirty(false), Some(bottom_right));
+        published.publish_from(&source, &[top_left]);
+        let resized = published.take_dirty(false).unwrap();
+        assert_eq!((resized.x, resized.y, resized.w, resized.h), (0, 0, 80, 60));
+        assert_eq!(published.take_dirty(false), None);
+    }
+
+    #[test]
+    fn published_framebuffer_drains_all_pending_regions_in_one_pull() {
+        let source = Framebuffer::new(100, 100);
+        let mut published = PublishedFramebuffer::new(100, 100);
+        let regions: Vec<_> = (0..10)
+            .map(|i| DirtyRect {
+                x: 10 + i * 3,
+                y: 20 + i * 2,
+                w: 1,
+                h: 1,
+            })
+            .collect();
+        published.publish_from(&source, &regions);
+        assert!(published.take_dirty(false).is_some());
+
+        published.publish_from(&source, &regions[..5]);
+        published.publish_from(&source, &regions[5..]);
+        assert_eq!(published.pending.as_slice(), regions.as_slice());
+        assert_eq!(
+            published.take_dirty(false),
+            Some(DirtyRect {
+                x: 10,
+                y: 20,
+                w: 28,
+                h: 19,
+            })
+        );
+        assert_eq!(published.take_dirty(false), None);
+
+        published.publish_from(&source, &regions);
+        assert_eq!(
+            published.take_dirty(true),
+            Some(DirtyRect {
+                x: 0,
+                y: 0,
+                w: 100,
+                h: 100,
+            })
+        );
+        assert_eq!(published.take_dirty(false), None);
     }
 
     #[test]

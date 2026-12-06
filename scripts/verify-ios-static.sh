@@ -167,7 +167,11 @@ with plist_path.open("rb") as fh:
 assert plist.get("UISupportsIndirectInputEvents") is True, "UISupportsIndirectInputEvents must be True"
 assert plist.get("UIApplicationSupportsIndirectInputEvents") is True, "UIApplicationSupportsIndirectInputEvents must be True"
 assert plist.get("UIRequiresFullScreen") is False, "UIRequiresFullScreen must be False"
-assert "audio" in plist.get("UIBackgroundModes", []), "audio missing from UIBackgroundModes"
+assert "audio" not in plist.get("UIBackgroundModes", []), "audio must pause in the background"
+assert plist.get("ITSAppUsesNonExemptEncryption") is False, "ITSAppUsesNonExemptEncryption must be False"
+with pathlib.Path("ios/Runner/PrivacyInfo.xcprivacy").open("rb") as fh:
+    manifest = plistlib.load(fh)
+assert manifest["NSPrivacyTracking"] is False, "Runner must declare that it does not track users"
 ipad_orientations = plist.get("UISupportedInterfaceOrientations~ipad", [])
 assert len(ipad_orientations) == 4, f"Expected 4 iPad orientations, got {ipad_orientations}"
 local_net = plist.get("NSLocalNetworkUsageDescription", "")
@@ -348,7 +352,7 @@ expected_keys = [
     "command_bar_pill",
     "command_bar_disconnect",
     "command_bar_input_mode",
-    "command_bar_keyboard",
+    "special_key_bar_keyboard_toggle",
     "command_bar_mute",
     "command_bar_zoom_reset",
     "special_key_bar",

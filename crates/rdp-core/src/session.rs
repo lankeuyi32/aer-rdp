@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use ironrdp_core::{Decode as _, ReadCursor};
 use ironrdp_dvc::DrdynvcClient;
+use ironrdp_egfx::client::GraphicsPipelineClient;
 use ironrdp_pdu::Action;
 use ironrdp_pdu::fast_path::{FastPathHeader, FastPathUpdatePdu, UpdateCode};
 use ironrdp_pdu::surface_commands::{FrameAction, SurfaceCommand};
@@ -15,7 +16,7 @@ use tracing::{debug, trace, warn};
 
 use crate::audio::AudioJitterBuffer;
 use crate::connector::{ConnectedSession, connect_and_activate, run_deactivation_reactivation};
-use crate::framebuffer::{DirtyRect, Framebuffer, PublishedFramebuffer};
+use crate::framebuffer::{DirtyRect, DirtyRegions, Framebuffer, PublishedFramebuffer};
 use crate::input::InputController;
 use crate::rdpsnd::{ActiveAudioRoute, AerRdpsndProcessor};
 use crate::types::{
@@ -120,6 +121,17 @@ impl SessionHandle {
         f(fb.width(), fb.height(), fb.data())
     }
 
+    /// Drains pending damage and reads its pixels under the same lock as frame publication.
+    pub fn with_framebuffer_patch<R>(
+        &self,
+        force_full: bool,
+        read: impl FnOnce(u16, u16, &[u8], DirtyRect) -> Option<R>,
+    ) -> Option<R> {
+        let mut fb = self.framebuffer.write().ok()?;
+        let rect = fb.take_dirty(force_full)?;
+        read(fb.width(), fb.height(), fb.data(), rect)
+    }
+
     pub fn framebuffer_sha256_hex(&self) -> String {
         let fb = self.framebuffer.read().expect("framebuffer lock");
         fb.sha256_hex()
@@ -151,7 +163,9 @@ pub fn connect(
 
     let (aligned_w, clamped_h) = config.aligned_dimensions();
     let confirm_notify = Arc::new(Notify::new());
-    let audio_buffer = Arc::new(Mutex::new(AudioJitterBuffer::new(Arc::clone(&confirm_notify))));
+    let audio_buffer = Arc::new(Mutex::new(AudioJitterBuffer::new(Arc::clone(
+        &confirm_notify,
+    ))));
     let framebuffer = Arc::new(RwLock::new(PublishedFramebuffer::new(aligned_w, clamped_h)));
     let cert_info_slot = Arc::new(RwLock::new(None));
 
@@ -239,50 +253,68 @@ impl CursorTracker {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Default)]
+struct StagedFrame {
+    dirty: DirtyRegions,
+    deadline: Option<tokio::time::Instant>,
+    announce_resize: bool,
+}
+
 fn flush_staged_frame(
-    staged_dirty: &mut Option<DirtyRect>,
-    staged_deadline: &mut Option<tokio::time::Instant>,
+    staged: &mut StagedFrame,
     decode_fb: &Framebuffer,
-    published_fb: &Arc<RwLock<PublishedFramebuffer>>,
+    published_fb: &RwLock<PublishedFramebuffer>,
     event_tx: &mpsc::UnboundedSender<SessionEvent>,
     session_start: Instant,
-    cur_width: u16,
-    cur_height: u16,
     frame_sync: bool,
 ) {
-    *staged_deadline = None;
-    let Some(d) = staged_dirty.take() else {
-        if frame_sync {
-            let presentation_ms = session_start.elapsed().as_millis() as u64;
-            let _ = event_tx.send(SessionEvent::FrameUpdated {
-                dirty_x: 0,
-                dirty_y: 0,
-                dirty_w: cur_width,
-                dirty_h: cur_height,
-                width: cur_width,
-                height: cur_height,
-                frame_sync: true,
-                presentation_ms,
-            });
+    staged.deadline = None;
+    let presentation_ms = session_start.elapsed().as_millis() as u64;
+    let emit = |rect: DirtyRect, frame_sync| {
+        let _ = event_tx.send(SessionEvent::FrameUpdated {
+            dirty_x: rect.x,
+            dirty_y: rect.y,
+            dirty_w: rect.w,
+            dirty_h: rect.h,
+            width: decode_fb.width(),
+            height: decode_fb.height(),
+            frame_sync,
+            presentation_ms,
+        });
+    };
+    if staged.dirty.is_empty() {
+        // Keep the sync notification for timing consumers. No pixels were published.
+        if frame_sync && !staged.announce_resize {
+            emit(
+                DirtyRect {
+                    x: 0,
+                    y: 0,
+                    w: 0,
+                    h: 0,
+                },
+                true,
+            );
         }
         return;
-    };
-
-    if let Ok(mut pub_guard) = published_fb.write() {
-        pub_guard.commit_from(decode_fb, d);
     }
-    let presentation_ms = session_start.elapsed().as_millis() as u64;
-    let _ = event_tx.send(SessionEvent::FrameUpdated {
-        dirty_x: d.x,
-        dirty_y: d.y,
-        dirty_w: d.w,
-        dirty_h: d.h,
-        width: cur_width,
-        height: cur_height,
-        frame_sync,
-        presentation_ms,
-    });
+
+    let full = published_fb
+        .write()
+        .expect("framebuffer lock")
+        .publish_from(decode_fb, staged.dirty.as_slice());
+    if std::mem::take(&mut staged.announce_resize) {
+        let _ = event_tx.send(SessionEvent::SessionStateChanged(SessionState::Active {
+            width: decode_fb.width(),
+            height: decode_fb.height(),
+        }));
+    }
+    let rects = full
+        .as_ref()
+        .map_or(staged.dirty.as_slice(), std::slice::from_ref);
+    for (index, &rect) in rects.iter().enumerate() {
+        emit(rect, frame_sync && index + 1 == rects.len());
+    }
+    staged.dirty.clear();
 }
 
 async fn await_optional_instant(deadline: Option<tokio::time::Instant>) {
@@ -343,10 +375,6 @@ async fn run_session_task(
     let mut cur_width = connection_result.desktop_size.width;
     let mut cur_height = connection_result.desktop_size.height;
     let mut decode_fb = Framebuffer::new(cur_width, cur_height);
-    {
-        let mut pub_fb = framebuffer.write().expect("framebuffer lock");
-        pub_fb.resize(cur_width, cur_height);
-    }
 
     let mut input_ctrl = InputController::new(cur_width, cur_height);
     let mut cursor = CursorTracker {
@@ -372,14 +400,26 @@ async fn run_session_task(
         height: cur_height,
     }));
 
-    let mut staged_dirty: Option<DirtyRect> = None;
-    let mut staged_deadline: Option<tokio::time::Instant> = None;
+    let mut staged = StagedFrame::default();
     let mut has_frame_markers = false;
     let mut deferred_cmd: Option<SessionCommand> = None;
 
     loop {
+        // A ready socket or command queue must not delay an expired frame deadline.
+        if staged
+            .deadline
+            .is_some_and(|deadline| deadline <= tokio::time::Instant::now())
+        {
+            flush_staged_frame(
+                &mut staged,
+                &decode_fb,
+                &framebuffer,
+                &event_tx,
+                session_start,
+                false,
+            );
+        }
         tokio::select! {
-            biased;
 
             _ = confirm_notify.notified() => {
                 let confirms = {
@@ -440,38 +480,43 @@ async fn run_session_task(
                             false
                         };
 
-                        let outputs =
-                            active_stage.process(decode_fb.image_mut(), action, &frame, None);
+                        // An EGFX reset can clear the decode buffer without changing its size or
+                        // emitting damage. Publish any staged legacy pixels before such a PDU.
+                        if action == Action::X224
+                            && !staged.dirty.is_empty()
+                            && active_stage.get_dvc::<GraphicsPipelineClient>().is_some()
+                        {
+                            flush_staged_frame(
+                                &mut staged,
+                                &decode_fb,
+                                &framebuffer,
+                                &event_tx,
+                                session_start,
+                                false,
+                            );
+                        }
+                        let outputs = active_stage.process(
+                            decode_fb.image_mut(), action, &frame, framed.last_read_at(),
+                        );
 
                         if let Some((new_w, new_h)) = decode_fb.sync_dimensions_from_image() {
                             cur_width = new_w;
                             cur_height = new_h;
-                            staged_dirty = None;
-                            staged_deadline = None;
-                            if let Ok(mut pub_fb) = framebuffer.write() {
-                                pub_fb.resize(new_w, new_h);
-                            }
+                            staged.dirty.clear();
+                            staged.deadline = None;
+                            staged.announce_resize = true;
                             input_ctrl.set_desktop_size(new_w, new_h);
-                            let _ = event_tx.send(SessionEvent::SessionStateChanged(
-                                SessionState::Active {
-                                    width: cur_width,
-                                    height: cur_height,
-                                },
-                            ));
                         }
 
                         let outputs = match outputs {
                             Ok(o) => o,
                             Err(err) => {
                                 flush_staged_frame(
-                                    &mut staged_dirty,
-                                    &mut staged_deadline,
+                                    &mut staged,
                                     &decode_fb,
                                     &framebuffer,
                                     &event_tx,
                                     session_start,
-                                    cur_width,
-                                    cur_height,
                                     false,
                                 );
                                 let _ = event_tx.send(SessionEvent::SessionStateChanged(
@@ -488,6 +533,12 @@ async fn run_session_task(
                         let mut do_deactivate = false;
                         let mut saw_fastpath_frame_ack = false;
                         let mut saw_graphics_in_pdu = false;
+                        for rect in active_stage.take_damage_regions() {
+                            if let Some(damage) = decode_fb.clamp_rect(&rect) {
+                                staged.dirty.add(damage);
+                                saw_graphics_in_pdu = true;
+                            }
+                        }
 
                         for out in outputs {
                             match out {
@@ -501,15 +552,6 @@ async fn run_session_task(
                                             terminate_reason = Some(err.to_string());
                                             break;
                                         }
-                                    }
-                                }
-                                ActiveStageOutput::GraphicsUpdate(rect) => {
-                                    if let Some(d) = decode_fb.clamp_rect(&rect) {
-                                        saw_graphics_in_pdu = true;
-                                        staged_dirty = Some(match staged_dirty {
-                                            Some(prev) => prev.union(d),
-                                            None => d,
-                                        });
                                     }
                                 }
                                 ActiveStageOutput::PointerBitmap(ptr) => {
@@ -547,37 +589,53 @@ async fn run_session_task(
                             }
                         }
 
+                        if active_stage.take_bitmap_recovery_request()
+                            && terminate_reason.is_none()
+                            && !do_deactivate
+                        {
+                            match active_stage.request_full_redraw(
+                                cur_width,
+                                cur_height,
+                                connection_result.refresh_rect_support,
+                                connection_result.suppress_output_support,
+                            ) {
+                                Ok(frames) => {
+                                    for bytes in frames {
+                                        if let Err(err) = framed.write_all(&bytes).await {
+                                            terminate_reason = Some(err.to_string());
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(err) => warn!(error = %err, "failed to encode bitmap recovery request"),
+                            }
+                        }
+
                         let frame_complete = prescan_sync
                             || saw_fastpath_frame_ack
                             || (action == Action::X224 && saw_graphics_in_pdu);
                         if frame_complete {
                             flush_staged_frame(
-                                &mut staged_dirty,
-                                &mut staged_deadline,
+                                &mut staged,
                                 &decode_fb,
                                 &framebuffer,
                                 &event_tx,
                                 session_start,
-                                cur_width,
-                                cur_height,
                                 prescan_sync || saw_fastpath_frame_ack,
                             );
-                        } else if staged_dirty.is_some() && staged_deadline.is_none() {
+                        } else if !staged.dirty.is_empty() && staged.deadline.is_none() {
                             let hold_ms = if has_frame_markers { 80 } else { 4 };
-                            staged_deadline =
+                            staged.deadline =
                                 Some(tokio::time::Instant::now() + Duration::from_millis(hold_ms));
                         }
 
                         if let Some(reason) = terminate_reason {
                             flush_staged_frame(
-                                &mut staged_dirty,
-                                &mut staged_deadline,
+                                &mut staged,
                                 &decode_fb,
                                 &framebuffer,
                                 &event_tx,
                                 session_start,
-                                cur_width,
-                                cur_height,
                                 false,
                             );
                             let (mut stream, _) = framed.into_inner();
@@ -590,14 +648,11 @@ async fn run_session_task(
 
                         if do_deactivate {
                             flush_staged_frame(
-                                &mut staged_dirty,
-                                &mut staged_deadline,
+                                &mut staged,
                                 &decode_fb,
                                 &framebuffer,
                                 &event_tx,
                                 session_start,
-                                cur_width,
-                                cur_height,
                                 false,
                             );
                             has_frame_markers = false;
@@ -616,17 +671,17 @@ async fn run_session_task(
                                         cur_width = new_w;
                                         cur_height = new_h;
                                         decode_fb.resize(new_w, new_h);
-                                        let mut pub_fb =
-                                            framebuffer.write().expect("framebuffer lock");
-                                        pub_fb.resize(new_w, new_h);
+                                        staged.announce_resize = true;
                                         input_ctrl.set_desktop_size(new_w, new_h);
                                     }
-                                    let _ = event_tx.send(SessionEvent::SessionStateChanged(
-                                        SessionState::Active {
-                                            width: cur_width,
-                                            height: cur_height,
-                                        },
-                                    ));
+                                    if !staged.announce_resize {
+                                        let _ = event_tx.send(SessionEvent::SessionStateChanged(
+                                            SessionState::Active {
+                                                width: cur_width,
+                                                height: cur_height,
+                                            },
+                                        ));
+                                    }
                                 }
                                 Err(err) => {
                                     let (mut stream, _) = framed.into_inner();
@@ -644,14 +699,11 @@ async fn run_session_task(
                     }
                     Err(err) => {
                         flush_staged_frame(
-                            &mut staged_dirty,
-                            &mut staged_deadline,
+                            &mut staged,
                             &decode_fb,
                             &framebuffer,
                             &event_tx,
                             session_start,
-                            cur_width,
-                            cur_height,
                             false,
                         );
                         debug!(error = %err, "socket read ended");
@@ -750,14 +802,11 @@ async fn run_session_task(
                     }
                     SessionCommand::Disconnect => {
                         flush_staged_frame(
-                            &mut staged_dirty,
-                            &mut staged_deadline,
+                            &mut staged,
                             &decode_fb,
                             &framebuffer,
                             &event_tx,
                             session_start,
-                            cur_width,
-                            cur_height,
                             false,
                         );
                         let released = input_ctrl.release_all();
@@ -787,7 +836,7 @@ async fn run_session_task(
                                         decode_fb.image_mut(),
                                         action,
                                         &frame,
-                                        None,
+                                        framed.last_read_at(),
                                     );
                                     if let Ok(outs) = res {
                                         let mut done = false;
@@ -829,16 +878,13 @@ async fn run_session_task(
                 }
             }
 
-            _ = await_optional_instant(staged_deadline), if staged_deadline.is_some() => {
+            _ = await_optional_instant(staged.deadline), if staged.deadline.is_some() => {
                 flush_staged_frame(
-                    &mut staged_dirty,
-                    &mut staged_deadline,
+                    &mut staged,
                     &decode_fb,
                     &framebuffer,
                     &event_tx,
                     session_start,
-                    cur_width,
-                    cur_height,
                     false,
                 );
             }
@@ -868,6 +914,34 @@ mod tests {
     use super::*;
     use ironrdp_core::encode_vec;
     use ironrdp_pdu::fast_path::{EncryptionFlags, Fragmentation};
+
+    #[test]
+    fn empty_frame_sync_does_not_publish_pixels() {
+        let mut staged = StagedFrame::default();
+        let decode = Framebuffer::new(16, 16);
+        let published = RwLock::new(PublishedFramebuffer::new(16, 16));
+        let (events, mut rx) = mpsc::unbounded_channel();
+
+        flush_staged_frame(
+            &mut staged,
+            &decode,
+            &published,
+            &events,
+            Instant::now(),
+            true,
+        );
+
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            SessionEvent::FrameUpdated {
+                dirty_w: 0,
+                dirty_h: 0,
+                frame_sync: true,
+                ..
+            }
+        ));
+        assert_eq!(published.write().unwrap().take_dirty(true), None);
+    }
 
     #[test]
     fn fastpath_sync_prescan_detects_synchronize_update_code() {

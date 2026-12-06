@@ -75,7 +75,7 @@ void main() {
       await enterSessionHandlingPrompts(tester, profileName: 'T3InputCombo');
 
       await openCommandBarAndTap(tester, AerKeys.commandBarInputMode);
-      await openCommandBarAndTap(tester, AerKeys.commandBarKeyboard);
+      await toggleSoftKeyboard(tester);
       await tester.drag(find.byKey(AerKeys.sessionCanvas), const Offset(40, 30));
       await tester.drag(find.byKey(AerKeys.commandBarPill), const Offset(50, 20));
       await tester.pumpAndSettle();
@@ -122,7 +122,7 @@ void main() {
 
       await tester.binding.setSurfaceSize(const Size(915, 412));
       await tester.pumpAndSettle();
-      await openCommandBarAndTap(tester, AerKeys.commandBarKeyboard);
+      await toggleSoftKeyboard(tester);
       await openCommandBarAndTap(tester, AerKeys.commandBarMute);
       expectNoOverflowErrors(tester);
     });

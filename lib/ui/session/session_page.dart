@@ -6,6 +6,8 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../models/connection_profile.dart';
 import '../../models/session_models.dart';
+import '../../models/shortcut_config.dart';
+import '../../services/android_session_service.dart';
 import '../../services/audio_sink_controller.dart';
 import '../../services/cert_trust_store.dart';
 import '../../services/rdp_session_client.dart';
@@ -31,6 +33,9 @@ class SessionPage extends StatefulWidget {
     this.initialHeight,
     this.onAttached,
     this.audioSinkController,
+    this.shortcutLayout,
+    this.onDisconnectRequested,
+    this.onCredentialsSubmitted,
   });
 
   final ConnectionProfile profile;
@@ -43,6 +48,9 @@ class SessionPage extends StatefulWidget {
   final int? initialHeight;
   final VoidCallback? onAttached;
   final AudioSinkController? audioSinkController;
+  final ShortcutLayout? shortcutLayout;
+  final VoidCallback? onDisconnectRequested;
+  final ValueChanged<AuthCredentials>? onCredentialsSubmitted;
 
   @override
   State<SessionPage> createState() => _SessionPageState();
@@ -61,7 +69,7 @@ class _SessionPageState extends State<SessionPage>
   StreamSubscription<RdpSessionEvent>? _eventSub;
   late SessionState _sessionState;
   CursorState? _cursorState;
-  int _frameRevision = 0;
+  final ValueNotifier<int> _frameRevision = ValueNotifier<int>(0);
   int _touchResetEpoch = 0;
 
   late InputMode _inputMode;
@@ -82,12 +90,14 @@ class _SessionPageState extends State<SessionPage>
   bool _certDialogOpen = false;
   bool _authDialogOpen = false;
   bool _endedCalled = false;
+  bool _disconnecting = false;
+  bool _keepAliveStarted = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    unawaited(_applyImmersiveMode());
+    unawaited(_setImmersiveMode(true));
     unawaited(_applyOrientationLock());
     unawaited(_applyPreferredFrameRate(widget.profile.displayConfig.targetFps));
     final int initW =
@@ -101,12 +111,14 @@ class _SessionPageState extends State<SessionPage>
     _viewportController = ViewportController(
       remoteWidth: initW,
       remoteHeight: initH,
+      initialStretch: widget.profile.displayConfig.stretchToFill,
     );
     _viewportController.addListener(_onViewportStateChanged);
     _audioSink = widget.audioSinkController ?? AudioSinkController();
     _inputMode = widget.profile.inputConfig.defaultMode;
     _eventSub = widget.controller.events.listen(_onSessionEvent);
     widget.onAttached?.call();
+    unawaited(_startKeepAliveIfVisible());
     if (widget.profile.audioConfig.mode != AudioMode.local) {
       unawaited(
         _logDisplay(
@@ -139,12 +151,51 @@ class _SessionPageState extends State<SessionPage>
     }
   }
 
-  Future<void> _applyImmersiveMode() {
-    return SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+  Future<void> _setImmersiveMode(bool enabled) async {
+    if (enabled && _endedCalled) return;
+    await Future.wait([
+      SystemChrome.setEnabledSystemUIMode(
+        enabled ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge,
+      ),
+      AndroidSessionService.setImmersiveMode(enabled),
+    ]);
   }
 
-  Future<void> _restoreSystemUiMode() {
-    return SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+  Future<void> _startKeepAliveIfVisible() async {
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (!AndroidSessionService.isSupported ||
+        _endedCalled ||
+        _disconnecting ||
+        _keepAliveStarted ||
+        _sessionState.phase != SessionPhase.active ||
+        (lifecycle != AppLifecycleState.resumed &&
+            lifecycle != AppLifecycleState.inactive)) {
+      return;
+    }
+    _keepAliveStarted = true;
+    try {
+      await AndroidSessionService.startKeepAlive(
+        title: widget.profile.name,
+        subtitle: '${widget.profile.host}:${widget.profile.port}',
+      );
+    } on PlatformException catch (error) {
+      _keepAliveStarted = false;
+      debugPrint('Could not start Android session keep-alive: $error');
+    }
+  }
+
+  Future<void> _stopKeepAlive() async {
+    if (!_keepAliveStarted) return;
+    _keepAliveStarted = false;
+    await AndroidSessionService.stopKeepAlive();
+  }
+
+  void _leaveSessionPresentation() {
+    unawaited(_applyPreferredFrameRate(0));
+    unawaited(_setImmersiveMode(false));
+    unawaited(
+      SystemChrome.setPreferredOrientations(const <DeviceOrientation>[]),
+    );
   }
 
   Future<void> _applyPreferredFrameRate(int fps) async {
@@ -232,12 +283,10 @@ class _SessionPageState extends State<SessionPage>
   void dispose() {
     _hudBannerTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
-    unawaited(_applyPreferredFrameRate(0));
-    unawaited(_restoreSystemUiMode());
-    unawaited(
-      SystemChrome.setPreferredOrientations(const <DeviceOrientation>[]),
-    );
+    if (!_endedCalled) _leaveSessionPresentation();
+    unawaited(_stopKeepAlive());
     _eventSub?.cancel();
+    _frameRevision.dispose();
     _closeTextInput();
     unawaited(_releaseAllKeysAndModifiers());
     unawaited(_audioSink.stop());
@@ -267,7 +316,7 @@ class _SessionPageState extends State<SessionPage>
       if (!_focusNode.hasFocus) {
         _focusNode.requestFocus();
       }
-      unawaited(_applyImmersiveMode());
+      unawaited(_setImmersiveMode(true));
     }
   }
 
@@ -286,22 +335,22 @@ class _SessionPageState extends State<SessionPage>
       unawaited(_releaseAllKeysAndModifiers());
       unawaited(_audioSink.onAppPaused());
     } else if (state == AppLifecycleState.resumed) {
-      unawaited(_applyImmersiveMode());
+      unawaited(_setImmersiveMode(true));
       unawaited(
         _applyPreferredFrameRate(widget.profile.displayConfig.targetFps),
       );
       unawaited(_audioSink.onAppResumed());
+      if (_sessionState.phase == SessionPhase.active && !_endedCalled) {
+        _frameRevision.value++;
+        unawaited(_startKeepAliveIfVisible());
+      }
     }
   }
 
   void _finishSession({String reason = '', bool clean = true}) {
     if (_endedCalled) return;
     _endedCalled = true;
-    unawaited(_applyPreferredFrameRate(0));
-    unawaited(_restoreSystemUiMode());
-    unawaited(
-      SystemChrome.setPreferredOrientations(const <DeviceOrientation>[]),
-    );
+    _leaveSessionPresentation();
     _closeTextInput();
     unawaited(_releaseAllKeysAndModifiers());
     unawaited(_audioSink.stop());
@@ -312,10 +361,11 @@ class _SessionPageState extends State<SessionPage>
         widget.onEnded();
       }
     }
+    unawaited(_stopKeepAlive());
   }
 
   void _onSessionEvent(RdpSessionEvent event) {
-    if (!mounted) return;
+    if (!mounted || _endedCalled) return;
     switch (event) {
       case SessionStateChangedEvent(:final state):
         setState(() {
@@ -333,7 +383,8 @@ class _SessionPageState extends State<SessionPage>
             }
           case SessionPhase.active:
             _viewportController.setRemoteSize(state.width, state.height);
-            setState(() => _frameRevision++);
+            _frameRevision.value++;
+            unawaited(_startKeepAliveIfVisible());
           case SessionPhase.disconnected:
             _finishSession(
               reason: state.disconnectReason,
@@ -343,10 +394,8 @@ class _SessionPageState extends State<SessionPage>
           case SessionPhase.reactivating:
             break;
         }
-      case FrameUpdatedEvent():
-        setState(() {
-          _frameRevision++;
-        });
+      case FrameUpdatedEvent(:final dirtyW, :final dirtyH):
+        if (dirtyW > 0 && dirtyH > 0) _frameRevision.value++;
       case CursorUpdatedEvent(:final cursor):
         setState(() {
           _cursorState = cursor;
@@ -414,14 +463,20 @@ class _SessionPageState extends State<SessionPage>
       ),
     );
     _authDialogOpen = false;
+    if (!mounted || _endedCalled) return;
     if (creds == null) {
       await _disconnect();
       return;
     }
+    widget.onCredentialsSubmitted?.call(creds);
     await widget.controller.submitCredentials(creds);
   }
 
   Future<void> _disconnect() async {
+    if (_endedCalled || _disconnecting) return;
+    _disconnecting = true;
+    widget.onDisconnectRequested?.call();
+    unawaited(_stopKeepAlive());
     _closeTextInput();
     await _releaseAllKeysAndModifiers();
     await _audioSink.stop();
@@ -559,7 +614,7 @@ class _SessionPageState extends State<SessionPage>
       if (!_focusNode.hasFocus) {
         _focusNode.requestFocus();
       }
-      unawaited(_applyImmersiveMode());
+      unawaited(_setImmersiveMode(true));
     }
   }
 
@@ -709,7 +764,7 @@ class _SessionPageState extends State<SessionPage>
       if (!_focusNode.hasFocus) {
         _focusNode.requestFocus();
       }
-      unawaited(_applyImmersiveMode());
+      unawaited(_setImmersiveMode(true));
     }
   }
 
@@ -775,7 +830,7 @@ class _SessionPageState extends State<SessionPage>
           if (!_focusNode.hasFocus) {
             _focusNode.requestFocus();
           }
-          unawaited(_applyImmersiveMode());
+          unawaited(_setImmersiveMode(true));
         } else {
           _showHudBanner('请使用悬浮菜单中的红色挂断键退出远程会话');
         }
@@ -821,7 +876,7 @@ class _SessionPageState extends State<SessionPage>
                       inputMode: _inputMode,
                       swapButtons: widget.profile.inputConfig.swapButtons,
                       cursorState: _cursorState,
-                      frameRevision: _frameRevision,
+                      frameRevisionListenable: _frameRevision,
                       touchResetEpoch: _touchResetEpoch,
                       bottomObstruction: canvasImeObstruction,
                       targetFps: widget.profile.displayConfig.targetFps,
@@ -897,7 +952,6 @@ class _SessionPageState extends State<SessionPage>
                     ),
                     safePadding: safePadding.copyWith(bottom: 0),
                     inputMode: _inputMode,
-                    keyboardVisible: _keyboardVisible,
                     muted: _muted,
                     stretchToFill: _viewportController.stretchToFill,
                     onDisconnect: () => unawaited(_disconnect()),
@@ -914,7 +968,6 @@ class _SessionPageState extends State<SessionPage>
                             : '触控直点模式：点哪按哪 · 双指滚动与缩放',
                       );
                     },
-                    onToggleKeyboard: _toggleKeyboard,
                     onToggleMute: () {
                       if (widget.profile.audioConfig.mode != AudioMode.local) {
                         _showHudBanner(
@@ -933,6 +986,7 @@ class _SessionPageState extends State<SessionPage>
                     right: 0,
                     bottom: imeBottom > 0 ? imeBottom : 0.0,
                     child: SpecialKeyBar(
+                      layout: widget.shortcutLayout,
                       activeModifiers: _stickyModifiers,
                       keyboardVisible: _keyboardVisible,
                       expanded: _shortcutTrayExpanded,

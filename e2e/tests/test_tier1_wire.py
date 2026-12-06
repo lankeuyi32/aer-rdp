@@ -741,7 +741,7 @@ class TestTier1FA10IpadStatic(WireE2ETestCase):
             or plist.get("UIApplicationSupportsIndirectInputEvents") is True,
             "Info.plist must enable indirect input events",
         )
-        self.assertIn("audio", plist.get("UIBackgroundModes", []))
+        self.assertNotIn("audio", plist.get("UIBackgroundModes", []))
         self.assertIs(plist.get("UIRequiresFullScreen"), False)
         ipad_orientations = plist.get("UISupportedInterfaceOrientations~ipad", [])
         self.assertGreaterEqual(len(ipad_orientations), 4)

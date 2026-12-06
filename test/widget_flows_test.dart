@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:ui' as ui;
 
 import 'package:aer_rdp/main.dart';
 import 'package:aer_rdp/models/connection_profile.dart';
 import 'package:aer_rdp/models/session_models.dart';
+import 'package:aer_rdp/models/shortcut_config.dart';
 import 'package:aer_rdp/services/cert_trust_store.dart';
 import 'package:aer_rdp/services/credential_vault.dart';
 import 'package:aer_rdp/services/demo_rdp_session_client.dart';
@@ -10,13 +12,164 @@ import 'package:aer_rdp/services/profile_store.dart';
 import 'package:aer_rdp/services/quick_connect_history_store.dart';
 import 'package:aer_rdp/services/rdp_session_client.dart';
 import 'package:aer_rdp/services/saved_credential_store.dart';
+import 'package:aer_rdp/services/scancode_mapper.dart';
+import 'package:aer_rdp/services/shortcut_store.dart';
 import 'package:aer_rdp/ui/aer_keys.dart';
+import 'package:aer_rdp/ui/connections/connection_center_page.dart';
 import 'package:aer_rdp/ui/connections/profile_form_dialog.dart';
+import 'package:aer_rdp/ui/session/command_bar_pill.dart';
+import 'package:aer_rdp/ui/session/session_canvas.dart';
+import 'package:aer_rdp/ui/session/session_page.dart';
+import 'package:aer_rdp/ui/session/special_key_bar.dart';
+import 'package:aer_rdp/ui/session/viewport_controller.dart';
+import 'package:flutter/foundation.dart' show debugDefaultTargetPlatformOverride;
+import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 void main() {
+  testWidgets('Shortcut editor commits drafts only on Save', (tester) async {
+    final profileStore = ProfileStore.inMemory();
+    final trustStore = CertTrustStore.inMemory();
+    final defaults = ShortcutLayout.defaults();
+    final store = ShortcutStore.inMemory(
+      ShortcutLayout(items: defaults.dockItems.take(2)),
+    );
+    addTearDown(profileStore.dispose);
+    addTearDown(trustStore.dispose);
+    addTearDown(store.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ConnectionCenterPage(
+          profileStore: profileStore,
+          credentialVault: CredentialVault.inMemory(),
+          certTrustStore: trustStore,
+          shortcutStore: store,
+          engineStatus: 'Ready',
+          onConnect: (_, {explicitPassword, required ephemeral}) {},
+        ),
+      ),
+    );
+
+    Future<void> tap(Finder finder) async {
+      await tester.ensureVisible(finder);
+      await tester.tap(finder);
+      await tester.pumpAndSettle();
+    }
+
+    final open = find.byKey(AerKeys.shortcutEditorButton);
+    await tap(open);
+    await tap(find.byKey(AerKeys.shortcutEditorResetButton));
+    await tap(find.byKey(AerKeys.shortcutEditorCancelButton));
+    expect(store.layout.items, hasLength(2));
+
+    await tap(open);
+    final escRow = find.byKey(
+      AerKeys.shortcutItemRow(defaults.dockItems.first.id),
+    );
+    await tap(find.descendant(of: escRow, matching: find.byTooltip('下移')));
+    await tap(find.byKey(AerKeys.shortcutEditorAddButton));
+    final form = find.byKey(AerKeys.shortcutItemDialog);
+    await tap(find.descendant(of: form, matching: find.text('常驻底栏')));
+    await tap(find.descendant(of: form, matching: find.text('Ctrl')));
+    await tap(find.byKey(AerKeys.shortcutItemMainKey));
+    await tap(
+      find.descendant(
+        of: find.byKey(AerKeys.shortcutKeyPickerDialog),
+        matching: find.text('Del'),
+      ),
+    );
+    await tap(find.byKey(AerKeys.shortcutItemSaveButton));
+    expect(store.layout.items, hasLength(2));
+    await tap(find.byKey(AerKeys.shortcutEditorSaveButton));
+
+    expect(store.layout.dockItems.map((item) => item.label), [
+      'Tab',
+      'Esc',
+      'Ctrl+Del',
+    ]);
+    expect(store.layout.dockItems.last.keys, [
+      StickyModifier.ctrl.scancode,
+      const ScancodeSpec(0x53, extended: true),
+    ]);
+
+    await tap(open);
+    await tap(find.descendant(of: escRow, matching: find.byTooltip('编辑')));
+    await tap(find.descendant(of: form, matching: find.text('展开面板')));
+    await tap(find.byKey(AerKeys.shortcutItemSaveButton));
+    final tabRow = find.byKey(
+      AerKeys.shortcutItemRow(defaults.dockItems[1].id),
+    );
+    await tap(find.descendant(of: tabRow, matching: find.byTooltip('删除')));
+    await tap(find.byKey(AerKeys.shortcutEditorSaveButton));
+    expect(store.layout.trayItems.single.label, 'Esc');
+    expect(store.layout.dockItems.single.label, 'Ctrl+Del');
+  });
+
+  testWidgets(
+    'Custom shortcut tray scrolls within its height and dispatches keys',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(320, 420);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      const key = ScancodeSpec(0x4B, extended: true);
+      final combo = [StickyModifier.win.scancode, key];
+      final layout = ShortcutLayout(
+        items: [
+          ShortcutItem(
+            id: 'dock',
+            label: 'Dock key',
+            placement: ShortcutPlacement.dock,
+            keys: [key],
+          ),
+          for (var index = 0; index < 80; index++)
+            ShortcutItem(
+              id: 'tray-$index',
+              label: 'Tray $index',
+              placement: ShortcutPlacement.tray,
+              keys: combo,
+            ),
+        ],
+      );
+      final keysSent = <ScancodeSpec>[];
+      final combosSent = <List<ScancodeSpec>>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            bottomNavigationBar: SpecialKeyBar(
+              layout: layout,
+              expanded: true,
+              activeModifiers: const {},
+              onToggleModifier: (_) {},
+              onPressSpecialKey: keysSent.add,
+              onCtrlAltDel: () {},
+              onSendCombo: combosSent.add,
+            ),
+          ),
+        ),
+      );
+      final tray = find.byKey(AerKeys.specialKeyBarExpandedPanel);
+      expect(tester.getSize(tray).height, SpecialKeyBar.expandedPanelHeight);
+      await tester.tap(find.text('Dock key'));
+      expect(keysSent, [key]);
+      final last = find.text('Tray 79');
+      await tester.scrollUntilVisible(
+        last,
+        140,
+        scrollable: find.descendant(
+          of: tray,
+          matching: find.byType(Scrollable),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(last);
+      expect(combosSent, [combo]);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets('Export preview is non-modal and Import rejects plaintext secret',
       (WidgetTester tester) async {
     final store = ProfileStore.inMemory(<ConnectionProfile>[
@@ -136,6 +289,425 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   });
+
+  for (final disconnectAfterResume in [false, true]) {
+    testWidgets(
+      'Android retries a lost session once '
+      '(${disconnectAfterResume ? 'just after resume' : 'in the background'})',
+      (tester) async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.android;
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        const keepAlive = MethodChannel('dev.aer.rdp/session_keepalive');
+        final messenger = tester.binding.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(keepAlive, (call) async {
+          return call.method == 'takeDisconnectRequest' ? false : null;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(keepAlive, null));
+        const profile = ConnectionProfile(
+          id: 'retry',
+          name: 'Retry host',
+          host: '127.0.0.1',
+          username: 'remote-user',
+          domain: 'WORKGROUP',
+          authMode: AuthMode.saved,
+        );
+        final client = _DelayedAudioSessionClient();
+        final store = ProfileStore.inMemory([profile]);
+        final vault = CredentialVault.inMemory();
+        await vault.savePassword(profile.id, 'retry-password');
+        await tester.pumpWidget(
+          AerRdpApp(
+            profileStore: store,
+            credentialVault: vault,
+            sessionClient: client,
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text(profile.name));
+        await tester.pump();
+        final original = client.controller;
+        final originalCredentials = client.lastRequest?.initialCredentials;
+        expect(originalCredentials?.password, 'retry-password');
+        const active = SessionStateChangedEvent(
+          SessionState.active(width: 1280, height: 720),
+        );
+        const lost = SessionStateChangedEvent(
+          SessionState.disconnected(reason: 'Network lost', clean: false),
+        );
+        original.emit(active);
+        await tester.pumpAndSettle();
+        expect(find.byKey(AerKeys.sessionPage), findsOneWidget);
+        client.resetController();
+
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        await tester.pump();
+        if (disconnectAfterResume) {
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.resumed,
+          );
+          await tester.pump();
+          original.emit(lost);
+        } else {
+          original.emit(lost);
+          await tester.pump();
+          expect(client.connectCalls, 1);
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.resumed,
+          );
+        }
+        await tester.pumpAndSettle();
+        expect(client.connectCalls, 2);
+        expect(client.lastRequest?.profile.id, profile.id);
+        expect(
+          client.lastRequest?.initialCredentials,
+          same(originalCredentials),
+        );
+        client.controller.emit(active);
+        await tester.pumpAndSettle();
+        expect(find.byKey(AerKeys.sessionPage), findsOneWidget);
+
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        client.controller.emit(lost);
+        await tester.pump();
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await tester.pumpAndSettle();
+        expect(client.connectCalls, 2);
+        expect(find.byKey(AerKeys.connectionCenterPage), findsOneWidget);
+      },
+    );
+  }
+
+  testWidgets(
+    'Android notification Disconnect closes the session without retry',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      const keepAlive = MethodChannel('dev.aer.rdp/session_keepalive');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final calls = <MethodCall>[];
+      var notificationDisconnect = false;
+      messenger.setMockMethodCallHandler(keepAlive, (call) async {
+        calls.add(call);
+        if (call.method == 'takeDisconnectRequest') {
+          final requested = notificationDisconnect;
+          notificationDisconnect = false;
+          return requested;
+        }
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(keepAlive, null));
+      const profile = ConnectionProfile(
+        id: 'notify',
+        name: 'Notification host',
+        host: '127.0.0.1',
+      );
+      final client = _DelayedAudioSessionClient();
+      await tester.pumpWidget(
+        AerRdpApp(
+          profileStore: ProfileStore.inMemory([profile]),
+          sessionClient: client,
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(profile.name));
+      await tester.pump();
+      client.controller.emit(
+        const SessionStateChangedEvent(
+          SessionState.active(width: 1280, height: 720),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(calls.where((call) => call.method == 'start').single.arguments, {
+        'title': profile.name,
+        'subtitle': '${profile.host}:${profile.port}',
+      });
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      notificationDisconnect = true;
+      await messenger.handlePlatformMessage(
+        keepAlive.name,
+        const StandardMethodCodec().encodeMethodCall(
+          const MethodCall('disconnectRequested'),
+        ),
+        (_) {},
+      );
+      await tester.pump();
+      expect(client.controller.disconnectCalls, 1);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(client.connectCalls, 1);
+      expect(calls.where((call) => call.method == 'stop'), hasLength(1));
+      expect(find.byKey(AerKeys.connectionCenterPage), findsOneWidget);
+    },
+  );
+
+  for (final mode in DisplayMode.values) {
+    for (final stretchToFill in [true, false]) {
+      testWidgets(
+        'Session honors stretchToFill=$stretchToFill for ${mode.name}',
+        (tester) async {
+          final controller = _DelayedAudioSessionController();
+          addTearDown(controller.dispose);
+          final profile = ConnectionProfile(
+            id: 'display-mode',
+            name: 'Display host',
+            host: '127.0.0.1',
+            displayConfig: DisplayConfig(
+              mode: mode,
+              stretchToFill: stretchToFill,
+            ),
+          );
+          await tester.pumpWidget(
+            MaterialApp(
+              home: SessionPage(
+                profile: profile,
+                controller: controller,
+                certTrustStore: CertTrustStore.inMemory(),
+                onEnded: () {},
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          final canvas =
+              tester.widget<SessionCanvas>(find.byType(SessionCanvas));
+          final viewport = canvas.viewportController;
+          expect(
+            viewport.computeFittedBaseRect(const Size(800, 600)),
+            stretchToFill
+                ? const Rect.fromLTWH(0, 0, 800, 600)
+                : const Rect.fromLTWH(0, 75, 800, 450),
+          );
+          final pill = find.byType(CommandBarPill);
+          expect(
+            tester.widget<CommandBarPill>(pill).stretchToFill,
+            stretchToFill,
+          );
+
+          await tester.tap(find.byKey(AerKeys.commandBarPill));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(AerKeys.commandBarZoomReset));
+          await tester.pumpAndSettle();
+          expect(
+            tester.widget<CommandBarPill>(pill).stretchToFill,
+            !stretchToFill,
+          );
+          expect(profile.displayConfig.stretchToFill, stretchToFill);
+        },
+        variant: const TargetPlatformVariant({
+          TargetPlatform.android,
+          TargetPlatform.iOS,
+        }),
+      );
+    }
+  }
+
+  testWidgets('One frame pull paints all ten dirty regions together', (
+    tester,
+  ) async {
+    const width = 520;
+    const height = 32;
+    const oldPixel = [0, 0, 255, 255];
+    const newPixel = [255, 0, 0, 255];
+    final regions = List.generate(
+      10,
+      (i) => (x: 238 + i * 31, y: 4 + (i % 2) * 8),
+    );
+    const patchX = 238;
+    const patchY = 4;
+    const patchW = 281;
+    const patchH = 10;
+    final patchBytes = Uint8List(patchW * patchH * 4);
+    for (var offset = 0; offset < patchBytes.length; offset += 4) {
+      patchBytes.setRange(offset, offset + 4, oldPixel);
+    }
+    for (final region in regions) {
+      for (var row = 0; row < 2; row++) {
+        final offset =
+            ((region.y - patchY + row) * patchW + region.x - patchX) * 4;
+        patchBytes.setRange(offset, offset + 8, [...newPixel, ...newPixel]);
+      }
+    }
+    final fullBytes = Uint8List(width * height * 4);
+    for (var offset = 0; offset < fullBytes.length; offset += 4) {
+      fullBytes.setRange(offset, offset + 4, oldPixel);
+    }
+
+    final requests = <bool>[];
+    FramePatch? pending = FramePatch(
+      x: patchX,
+      y: patchY,
+      w: patchW,
+      h: patchH,
+      fbWidth: width,
+      fbHeight: height,
+      isFullFrame: false,
+      rgbaBytes: patchBytes,
+    );
+    final controller = _DelayedAudioSessionController()
+      ..onTakeFramePatch = (forceFull) {
+        requests.add(forceFull);
+        if (forceFull) {
+          return FramePatch(
+            x: 0,
+            y: 0,
+            w: width,
+            h: height,
+            fbWidth: width,
+            fbHeight: height,
+            isFullFrame: true,
+            rgbaBytes: fullBytes,
+          );
+        }
+        final patch = pending;
+        pending = null;
+        return patch;
+      };
+    final viewport = ViewportController(
+      remoteWidth: width,
+      remoteHeight: height,
+    );
+    final revision = ValueNotifier(0);
+    addTearDown(controller.dispose);
+    addTearDown(viewport.dispose);
+    addTearDown(revision.dispose);
+    final boundaryKey = GlobalKey();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Center(
+          child: SizedBox(
+            width: width.toDouble(),
+            height: height.toDouble(),
+            child: RepaintBoundary(
+              key: boundaryKey,
+              child: SessionCanvas(
+                controller: controller,
+                viewportController: viewport,
+                inputMode: InputMode.directTouch,
+                swapButtons: false,
+                frameRevisionListenable: revision,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    final painter = tester
+        .widget<CustomPaint>(
+          find.descendant(
+            of: find.byType(SessionCanvas),
+            matching: find.byType(CustomPaint),
+          ),
+        )
+        .painter!;
+
+    Future<void> presentNextFrame() async {
+      await tester.runAsync(() async {
+        final published = Completer<void>();
+        painter.addListener(published.complete);
+        try {
+          await tester.pump(const Duration(milliseconds: 17));
+          await published.future.timeout(const Duration(seconds: 5));
+        } finally {
+          painter.removeListener(published.complete);
+        }
+      });
+      await tester.pump();
+    }
+
+    await presentNextFrame();
+    expect(requests, [true]);
+    for (final _ in regions) {
+      revision.value++;
+    }
+    await presentNextFrame();
+    await tester.pump(const Duration(milliseconds: 17));
+    expect(requests, [true, false]);
+    expect(pending, isNull);
+    await tester.runAsync(() async {
+      final boundary = tester.renderObject<RenderRepaintBoundary>(
+        find.byKey(boundaryKey),
+      );
+      final image = await boundary.toImage();
+      try {
+        final bytes = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+        final pixels = bytes!.buffer.asUint8List();
+        List<int> pixelAt(int x, int y) {
+          final offset = (y * width + x) * 4;
+          return pixels.sublist(offset, offset + 4);
+        }
+        for (final region in regions) {
+          expect(pixelAt(region.x, region.y), newPixel, reason: '$region');
+        }
+        expect(pixelAt(256, 4), oldPixel);
+        expect(pixelAt(512, 12), oldPixel);
+      } finally {
+        image.dispose();
+      }
+    });
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'Session frame notifications refresh without rebuilding the page',
+    (tester) async {
+      const profile = ConnectionProfile(
+        id: 'frames',
+        name: 'Frame host',
+        host: '127.0.0.1',
+      );
+      final client = _DelayedAudioSessionClient();
+      await tester.pumpWidget(
+        AerRdpApp(
+          profileStore: ProfileStore.inMemory([profile]),
+          sessionClient: client,
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(profile.name));
+      await tester.pump();
+      client.controller.emit(
+        const SessionStateChangedEvent(
+          SessionState.active(width: 1280, height: 720),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final canvas = find.byType(SessionCanvas);
+      final original = tester.widget<SessionCanvas>(canvas);
+      final revision = original.frameRevisionListenable!;
+      final initialRevision = revision.value;
+
+      FrameUpdatedEvent frame(int width, int height) => FrameUpdatedEvent(
+        dirtyX: 0,
+        dirtyY: 0,
+        dirtyW: width,
+        dirtyH: height,
+        width: 1280,
+        height: 720,
+        frameSync: false,
+        presentationMs: 0,
+      );
+      client.controller.emit(frame(0, 10));
+      client.controller.emit(frame(10, 0));
+      await tester.pump();
+      expect(revision.value, initialRevision);
+      client.controller.emit(frame(10, 10));
+      await tester.pump();
+      expect(revision.value, initialRevision + 1);
+      expect(tester.widget<SessionCanvas>(canvas), same(original));
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(revision.value, initialRevision + 2);
+    },
+  );
 
   test('SessionEventBroadcaster replays events emitted during 0-listener handoff gap',
       () async {
@@ -423,6 +995,55 @@ void main() {
     expect(result!.preserveSavedPassword, isTrue);
   });
 
+  testWidgets('ProfileFormDialog saves and reloads the default Fill setting', (
+    tester,
+  ) async {
+    ConnectionProfile? savedProfile;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: FilledButton(
+              onPressed: () async {
+                final result = await showDialog<ProfileFormResult>(
+                  context: context,
+                  builder: (_) => ProfileFormDialog(existing: savedProfile),
+                );
+                savedProfile = result?.profile;
+              },
+              child: const Text('Open profile'),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    final open = find.text('Open profile');
+    final fillToggle = find.byKey(AerKeys.profileFormStretchToFill);
+    final save = find.byKey(AerKeys.profileFormSave);
+    await tester.tap(open);
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(fillToggle).value, isTrue);
+
+    await tester.enterText(find.byKey(AerKeys.profileFormHost), '10.0.0.88');
+    await tester.ensureVisible(fillToggle);
+    await tester.tap(fillToggle);
+    await tester.pumpAndSettle();
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(savedProfile?.displayConfig.stretchToFill, isFalse);
+
+    await tester.tap(open);
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(fillToggle).value, isFalse);
+    await tester.ensureVisible(fillToggle);
+    await tester.tap(fillToggle);
+    await tester.pumpAndSettle();
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(savedProfile?.displayConfig.stretchToFill, isTrue);
+  });
+
   testWidgets(
       'ProfileFormDialog supports custom FPS and custom bandwidth Mbps configuration',
       (WidgetTester tester) async {
@@ -707,6 +1328,7 @@ class _SlowNullCredentialVault extends CredentialVault {
 class _DelayedAudioSessionClient implements RdpSessionClient {
   _DelayedAudioSessionController controller = _DelayedAudioSessionController();
   ConnectRequest? lastRequest;
+  int connectCalls = 0;
 
   void resetController() {
     controller = _DelayedAudioSessionController();
@@ -714,6 +1336,7 @@ class _DelayedAudioSessionClient implements RdpSessionClient {
 
   @override
   Future<RdpSessionController> connect(ConnectRequest request) async {
+    connectCalls++;
     lastRequest = request;
     return controller;
   }
@@ -722,6 +1345,8 @@ class _DelayedAudioSessionClient implements RdpSessionClient {
 class _DelayedAudioSessionController implements RdpSessionController {
   final SessionEventBroadcaster _broadcaster = SessionEventBroadcaster();
   int readAudioCalls = 0;
+  int disconnectCalls = 0;
+  FramePatch? Function(bool forceFull)? onTakeFramePatch;
 
   @override
   Stream<RdpSessionEvent> get events => _broadcaster.stream;
@@ -738,7 +1363,9 @@ class _DelayedAudioSessionController implements RdpSessionController {
   }
 
   @override
-  Future<void> disconnect() async {}
+  Future<void> disconnect() async {
+    disconnectCalls++;
+  }
 
   @override
   void dispose() => _broadcaster.dispose();
@@ -776,5 +1403,6 @@ class _DelayedAudioSessionController implements RdpSessionController {
   Future<void> submitCredentials(AuthCredentials creds) async {}
 
   @override
-  Future<FramePatch?> takeFramePatch({bool forceFull = false}) async => null;
+  Future<FramePatch?> takeFramePatch({bool forceFull = false}) async =>
+      onTakeFramePatch?.call(forceFull);
 }

@@ -495,7 +495,7 @@ void main() {
 
       expect(find.byKey(AerKeys.commandBarDisconnect), findsOneWidget);
       expect(find.byKey(AerKeys.commandBarInputMode), findsOneWidget);
-      expect(find.byKey(AerKeys.commandBarKeyboard), findsOneWidget);
+      expect(find.byKey(AerKeys.specialKeyBarKeyboardToggle), findsOneWidget);
       expect(find.byKey(AerKeys.commandBarMute), findsOneWidget);
       expect(find.byKey(AerKeys.commandBarZoomReset), findsOneWidget);
     });
@@ -514,9 +514,9 @@ void main() {
       );
       await enterSessionHandlingPrompts(tester, profileName: 'OskHost');
 
-      await openCommandBarAndTap(tester, AerKeys.commandBarKeyboard);
+      await toggleSoftKeyboard(tester);
       expect(find.byKey(AerKeys.specialKeyBar), findsOneWidget);
-      await openCommandBarAndTap(tester, AerKeys.commandBarKeyboard);
+      await toggleSoftKeyboard(tester);
     });
 
     testWidgets('T1-FA09-02 Special key bar sticky Ctrl Alt Del and F5', (
@@ -531,7 +531,7 @@ void main() {
       );
       await enterSessionHandlingPrompts(tester, profileName: 'SpecialKeyHost');
 
-      await openCommandBarAndTap(tester, AerKeys.commandBarKeyboard);
+      await toggleSoftKeyboard(tester);
       expect(find.byKey(AerKeys.specialKeyBar), findsOneWidget);
       expect(find.text('Ctrl'), findsOneWidget);
       expect(find.text('Alt'), findsOneWidget);
@@ -549,7 +549,7 @@ void main() {
         password: 'testpass',
       );
       await enterSessionHandlingPrompts(tester, profileName: 'UnicodeHost');
-      await openCommandBarAndTap(tester, AerKeys.commandBarKeyboard);
+      await toggleSoftKeyboard(tester);
       tester.testTextInput.enterText('你好é');
       await tester.pumpAndSettle();
       expect(find.byKey(AerKeys.sessionPage), findsOneWidget);

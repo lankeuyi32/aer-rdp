@@ -143,7 +143,24 @@ class DisplayConfig {
     this.targetFps = 60,
     this.bandwidthMode = BandwidthMode.balanced,
     this.maxBandwidthMbps = 15,
+    this.stretchToFill = true,
   });
+
+  factory DisplayConfig.fromJson(Map<String, Object?> json) {
+    return DisplayConfig(
+      mode: DisplayMode.fromJson(json['mode'])!,
+      width: json['width'] as int,
+      height: json['height'] as int,
+      scale: (json['scale'] as num).toDouble(),
+      orientationLock: OrientationLock.fromJson(json['orientationLock'])!,
+      targetFps: (json['targetFps'] as int?) ?? 60,
+      bandwidthMode:
+          BandwidthMode.fromJson(json['bandwidthMode']) ?? BandwidthMode.balanced,
+      maxBandwidthMbps: (json['maxBandwidthMbps'] as int?) ?? 15,
+      stretchToFill:
+          json.containsKey('stretchToFill') ? json['stretchToFill'] as bool : true,
+    );
+  }
 
   final DisplayMode mode;
   final int width;
@@ -153,6 +170,7 @@ class DisplayConfig {
   final int targetFps;
   final BandwidthMode bandwidthMode;
   final int maxBandwidthMbps;
+  final bool stretchToFill;
 
   BandwidthMode get effectiveProtocolBandwidth {
     if (bandwidthMode != BandwidthMode.custom) {
@@ -176,6 +194,7 @@ class DisplayConfig {
     int? targetFps,
     BandwidthMode? bandwidthMode,
     int? maxBandwidthMbps,
+    bool? stretchToFill,
   }) {
     return DisplayConfig(
       mode: mode ?? this.mode,
@@ -186,6 +205,7 @@ class DisplayConfig {
       targetFps: targetFps ?? this.targetFps,
       bandwidthMode: bandwidthMode ?? this.bandwidthMode,
       maxBandwidthMbps: maxBandwidthMbps ?? this.maxBandwidthMbps,
+      stretchToFill: stretchToFill ?? this.stretchToFill,
     );
   }
 
@@ -198,7 +218,34 @@ class DisplayConfig {
         'targetFps': targetFps,
         'bandwidthMode': bandwidthMode.jsonValue,
         'maxBandwidthMbps': maxBandwidthMbps,
+        'stretchToFill': stretchToFill,
       };
+
+  @override
+  bool operator ==(Object other) =>
+      other is DisplayConfig &&
+      other.mode == mode &&
+      other.width == width &&
+      other.height == height &&
+      other.scale == scale &&
+      other.orientationLock == orientationLock &&
+      other.targetFps == targetFps &&
+      other.bandwidthMode == bandwidthMode &&
+      other.maxBandwidthMbps == maxBandwidthMbps &&
+      other.stretchToFill == stretchToFill;
+
+  @override
+  int get hashCode => Object.hash(
+        mode,
+        width,
+        height,
+        scale,
+        orientationLock,
+        targetFps,
+        bandwidthMode,
+        maxBandwidthMbps,
+        stretchToFill,
+      );
 }
 
 class AudioConfig {

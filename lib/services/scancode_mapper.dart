@@ -220,6 +220,9 @@ abstract final class ScancodeMapper {
     return _logicalMap[event.logicalKey] ?? _physicalMap[event.physicalKey];
   }
 
+  static Iterable<LogicalKeyboardKey> get supportedLogicalKeys =>
+      _logicalMap.keys;
+
   static ScancodeSpec? mapLogicalKey(LogicalKeyboardKey key) =>
       _logicalMap[key];
 

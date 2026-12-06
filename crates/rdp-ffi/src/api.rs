@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 use flutter_rust_bridge::frb;
 use rdp_core::{
@@ -433,65 +433,26 @@ pub struct FfiAudioReadResult {
     pub bits_per_sample: u16,
 }
 
-fn coalesce_dirty_rect(slot: &Mutex<Option<DirtyRect>>, next: DirtyRect) {
-    if next.w == 0 || next.h == 0 {
-        return;
-    }
-    if let Ok(mut guard) = slot.lock() {
-        *guard = Some(match *guard {
-            Some(prev) => prev.union(next),
-            None => next,
-        });
-    }
-}
-
 fn extract_frame_patch(
     fb_w: u16,
     fb_h: u16,
     data: &[u8],
-    dirty: Option<DirtyRect>,
-    force_full: bool,
+    dirty: DirtyRect,
 ) -> Option<FfiFramePatch> {
-    if !force_full && dirty.is_none() {
-        return None;
-    }
     let expected_len = usize::from(fb_w) * usize::from(fb_h) * 4;
-    if fb_w == 0 || fb_h == 0 || data.len() < expected_len {
+    if data.len() < expected_len || dirty.x >= fb_w || dirty.y >= fb_h || dirty.w == 0 || dirty.h == 0 {
         return None;
     }
-    if force_full {
+    let x = dirty.x;
+    let y = dirty.y;
+    let w = dirty.w.min(fb_w - x);
+    let h = dirty.h.min(fb_h - y);
+    if x == 0 && y == 0 && w == fb_w && h == fb_h {
         return Some(FfiFramePatch {
-            x: 0,
-            y: 0,
-            w: fb_w,
-            h: fb_h,
-            fb_width: fb_w,
-            fb_height: fb_h,
-            is_full_frame: true,
-            rgba_bytes: data[..expected_len].to_vec(),
-        });
-    }
-
-    let d = dirty?;
-    if d.x >= fb_w || d.y >= fb_h || d.w == 0 || d.h == 0 {
-        return None;
-    }
-    let x = d.x;
-    let y = d.y;
-    let w = d.w.min(fb_w - x);
-    let h = d.h.min(fb_h - y);
-    if w == 0 || h == 0 {
-        return None;
-    }
-
-    let dirty_area = u64::from(w) * u64::from(h);
-    let total_area = u64::from(fb_w) * u64::from(fb_h);
-    if (x == 0 && y == 0 && w == fb_w && h == fb_h) || dirty_area * 5 >= total_area * 4 {
-        return Some(FfiFramePatch {
-            x: 0,
-            y: 0,
-            w: fb_w,
-            h: fb_h,
+            x,
+            y,
+            w,
+            h,
             fb_width: fb_w,
             fb_height: fb_h,
             is_full_frame: true,
@@ -564,7 +525,6 @@ fn read_audio_from_buffer(
 #[frb(opaque)]
 pub struct FfiSessionHandle {
     inner: SessionHandle,
-    pending_dirty: Arc<Mutex<Option<DirtyRect>>>,
     event_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<SessionEvent>>>,
 }
 
@@ -583,7 +543,6 @@ pub fn create_session(
     }
     Ok(FfiSessionHandle {
         inner: handle,
-        pending_dirty: Arc::new(Mutex::new(None)),
         event_rx: Mutex::new(Some(event_rx)),
     })
 }
@@ -596,41 +555,9 @@ impl FfiSessionHandle {
             .map_err(|_| anyhow::anyhow!("event_rx mutex poisoned"))?
             .take()
             .ok_or_else(|| anyhow::anyhow!("session events already subscribed"))?;
-        let pending_dirty_task = Arc::clone(&self.pending_dirty);
 
         runtime().spawn(async move {
             while let Some(ev) = rx.recv().await {
-                match &ev {
-                    SessionEvent::FrameUpdated {
-                        dirty_x,
-                        dirty_y,
-                        dirty_w,
-                        dirty_h,
-                        ..
-                    } => {
-                        coalesce_dirty_rect(
-                            &pending_dirty_task,
-                            DirtyRect {
-                                x: *dirty_x,
-                                y: *dirty_y,
-                                w: *dirty_w,
-                                h: *dirty_h,
-                            },
-                        );
-                    }
-                    SessionEvent::SessionStateChanged(SessionState::Active { width, height }) => {
-                        coalesce_dirty_rect(
-                            &pending_dirty_task,
-                            DirtyRect {
-                                x: 0,
-                                y: 0,
-                                w: *width,
-                                h: *height,
-                            },
-                        );
-                    }
-                    _ => {}
-                }
                 if events.add(FfiSessionEvent::from(ev)).is_err() {
                     break;
                 }
@@ -718,13 +645,9 @@ impl FfiSessionHandle {
     }
 
     pub async fn take_frame_patch(&self, force_full: bool) -> Option<FfiFramePatch> {
-        let dirty = self
-            .pending_dirty
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take());
+        // Copy pixels for all pending damage before releasing the publication lock.
         self.inner
-            .with_framebuffer_rgba(|fb_w, fb_h, data| extract_frame_patch(fb_w, fb_h, data, dirty, force_full))
+            .with_framebuffer_patch(force_full, extract_frame_patch)
     }
 
     #[frb(sync)]
@@ -741,6 +664,8 @@ impl FfiSessionHandle {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use rdp_core::AudioStreamFormat;
     use tokio::sync::Notify;
@@ -811,37 +736,7 @@ mod tests {
     }
 
     #[test]
-    fn ffi_dirty_rect_coalescing_and_subrect_extraction() {
-        let slot = Mutex::new(None);
-        coalesce_dirty_rect(
-            &slot,
-            DirtyRect {
-                x: 2,
-                y: 1,
-                w: 3,
-                h: 2,
-            },
-        );
-        coalesce_dirty_rect(
-            &slot,
-            DirtyRect {
-                x: 4,
-                y: 2,
-                w: 2,
-                h: 2,
-            },
-        );
-        let merged = slot.lock().unwrap().take().unwrap();
-        assert_eq!(
-            merged,
-            DirtyRect {
-                x: 2,
-                y: 1,
-                w: 4,
-                h: 3
-            }
-        );
-
+    fn ffi_subrect_extraction_preserves_the_requested_bounds() {
         let fb_w = 10u16;
         let fb_h = 10u16;
         let mut data = vec![0u8; usize::from(fb_w) * usize::from(fb_h) * 4];
@@ -855,45 +750,25 @@ mod tests {
             }
         }
 
-        assert!(extract_frame_patch(fb_w, fb_h, &data, None, false).is_none());
-
-        let patch = extract_frame_patch(fb_w, fb_h, &data, Some(merged), false).unwrap();
+        let subrect = DirtyRect { x: 2, y: 1, w: 4, h: 3 };
+        let patch = extract_frame_patch(fb_w, fb_h, &data, subrect).unwrap();
         assert!(!patch.is_full_frame);
         assert_eq!((patch.x, patch.y, patch.w, patch.h), (2, 1, 4, 3));
         assert_eq!(patch.rgba_bytes.len(), 4 * 3 * 4);
-        assert_eq!(&patch.rgba_bytes[0..4], &[2, 1, 0x55, 0xFF]);
+        let pixels: Vec<_> = (1..4)
+            .flat_map(|y| (2..6).flat_map(move |x| [x, y, 0x55, 0xFF]))
+            .collect();
+        assert_eq!(patch.rgba_bytes, pixels);
 
-        let sub_80 = extract_frame_patch(
-            fb_w,
-            fb_h,
-            &data,
-            Some(DirtyRect {
-                x: 0,
-                y: 0,
-                w: 8,
-                h: 8,
-            }),
-            false,
-        )
-        .unwrap();
-        assert!(!sub_80.is_full_frame);
-        assert_eq!(sub_80.rgba_bytes.len(), 8 * 8 * 4);
+        let large_subrect = DirtyRect { x: 0, y: 0, w: 9, h: 9 };
+        let patch = extract_frame_patch(fb_w, fb_h, &data, large_subrect).unwrap();
+        assert!(!patch.is_full_frame);
+        assert_eq!(patch.rgba_bytes.len(), 9 * 9 * 4);
 
-        let full = extract_frame_patch(
-            fb_w,
-            fb_h,
-            &data,
-            Some(DirtyRect {
-                x: 0,
-                y: 0,
-                w: 9,
-                h: 9,
-            }),
-            false,
-        )
-        .unwrap();
-        assert!(full.is_full_frame);
-        assert_eq!(full.rgba_bytes.len(), data.len());
+        let full_rect = DirtyRect { x: 0, y: 0, w: fb_w, h: fb_h };
+        let patch = extract_frame_patch(fb_w, fb_h, &data, full_rect).unwrap();
+        assert!(patch.is_full_frame);
+        assert_eq!(patch.rgba_bytes, data);
     }
 
     #[test]

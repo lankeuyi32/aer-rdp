@@ -2,11 +2,14 @@ import 'dart:io';
 
 import 'package:aer_rdp/models/connection_profile.dart';
 import 'package:aer_rdp/models/saved_credential.dart';
+import 'package:aer_rdp/models/shortcut_config.dart';
 import 'package:aer_rdp/services/cert_trust_store.dart';
 import 'package:aer_rdp/services/credential_vault.dart';
 import 'package:aer_rdp/services/profile_store.dart';
 import 'package:aer_rdp/services/quick_connect_history_store.dart';
 import 'package:aer_rdp/services/saved_credential_store.dart';
+import 'package:aer_rdp/services/scancode_mapper.dart';
+import 'package:aer_rdp/services/shortcut_store.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -70,6 +73,48 @@ void main() {
       expect(files.any((f) => f.path.contains('.corrupt.')), isTrue);
     });
   });
+
+  test(
+    'ShortcutStore serializes saves and restores defaults for corrupt JSON',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'aer_rdp_shortcuts_test_',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final store = ShortcutStore(directoryProvider: () async => directory);
+      final reloaded = ShortcutStore(directoryProvider: () async => directory);
+      addTearDown(store.dispose);
+      addTearDown(reloaded.dispose);
+      final defaults = ShortcutLayout.defaults();
+      await store.load();
+      expect(store.layout.toJson(), defaults.toJson());
+
+      final custom = ShortcutLayout(
+        items: [
+          ShortcutItem(
+            id: 'win-del',
+            label: 'Win+Del',
+            placement: ShortcutPlacement.tray,
+            keys: [
+              StickyModifier.win.scancode,
+              const ScancodeSpec(0x53, extended: true),
+            ],
+          ),
+          defaults.dockItems.first,
+        ],
+      );
+      await Future.wait([store.resetToDefaults(), store.saveLayout(custom)]);
+      await reloaded.load();
+      expect(reloaded.layout.toJson(), custom.toJson());
+      expect(reloaded.layout.dockItems.single.label, 'Esc');
+      expect(reloaded.layout.trayItems.single.keys, custom.items.first.keys);
+
+      final file = await directory.list().single;
+      await File(file.path).writeAsString('{incomplete');
+      await reloaded.load();
+      expect(reloaded.layout.toJson(), defaults.toJson());
+    },
+  );
 
   group('CredentialVault & CertTrustStore', () {
     test('CredentialVault saves, loads, and deletes secrets in memory',

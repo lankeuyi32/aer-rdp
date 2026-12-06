@@ -210,7 +210,7 @@ class TestTier3Combinations(WireE2ETestCase):
     def test_T3_10_ipad_audio_session_and_scancode_compatibility(self) -> None:
         with (REPO_ROOT / "ios" / "Runner" / "Info.plist").open("rb") as fh:
             plist = plistlib.load(fh)
-        self.assertIn("audio", plist.get("UIBackgroundModes", []))
+        self.assertNotIn("audio", plist.get("UIBackgroundModes", []))
         swift_files = list((REPO_ROOT / "ios" / "Runner").rglob("*.swift"))
         combined = "\n".join(p.read_text(encoding="utf-8") for p in swift_files)
         self.assertIn("AVAudioSession", combined)

@@ -10,6 +10,7 @@ import 'package:material_ui/material_ui.dart';
 import 'models/connection_profile.dart';
 import 'models/saved_credential.dart';
 import 'models/session_models.dart';
+import 'services/android_session_service.dart';
 import 'services/cert_trust_store.dart';
 import 'services/credential_vault.dart';
 import 'services/demo_rdp_session_client.dart';
@@ -18,6 +19,7 @@ import 'services/quick_connect_history_store.dart';
 import 'services/rdp_session_client.dart';
 import 'services/rust_rdp_session_client.dart';
 import 'services/saved_credential_store.dart';
+import 'services/shortcut_store.dart';
 import 'ui/connections/connection_center_page.dart';
 import 'ui/session/auth_prompt_dialog.dart';
 import 'ui/session/cert_trust_dialog.dart';
@@ -60,7 +62,9 @@ class AerRdpApp extends StatefulWidget {
   State<AerRdpApp> createState() => _AerRdpAppState();
 }
 
-class _AerRdpAppState extends State<AerRdpApp> {
+class _AerRdpAppState extends State<AerRdpApp> with WidgetsBindingObserver {
+  static const _androidResumeGrace = Duration(seconds: 3);
+
   final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
   final GlobalKey<ScaffoldMessengerState> _messengerKey =
       GlobalKey<ScaffoldMessengerState>();
@@ -70,6 +74,7 @@ class _AerRdpAppState extends State<AerRdpApp> {
   late final CertTrustStore _certTrustStore;
   late final SavedCredentialStore _savedCredentialStore;
   late final QuickConnectHistoryStore _quickConnectHistoryStore;
+  late final ShortcutStore _shortcutStore;
   late final RdpSessionClient _sessionClient;
 
   ConnectionProfile? _activeProfile;
@@ -81,6 +86,13 @@ class _AerRdpAppState extends State<AerRdpApp> {
   RdpSessionController? _pendingController;
   StreamSubscription<RdpSessionEvent>? _handshakeSub;
   bool _handshakeDialogOpen = false;
+  int _connectionGeneration = 0;
+
+  bool _androidInBackground = false;
+  DateTime? _androidResumedAt;
+  bool _reconnecting = false;
+  ({ConnectionProfile profile, AuthCredentials? credentials, bool ephemeral})?
+  _androidReconnect;
 
   @override
   void initState() {
@@ -101,14 +113,35 @@ class _AerRdpAppState extends State<AerRdpApp> {
     _quickConnectHistoryStore = widget.quickConnectHistoryStore ??
         QuickConnectHistoryStore(inMemoryOnly: !rustReady);
 
-    _profileStore.load();
-    _certTrustStore.load();
-    _savedCredentialStore.load();
-    _quickConnectHistoryStore.load();
+    _shortcutStore = rustReady ? ShortcutStore() : ShortcutStore.inMemory();
+    unawaited(_loadStores());
+    if (AndroidSessionService.isSupported) {
+      final binding = WidgetsBinding.instance;
+      binding.addObserver(this);
+      if (binding.lifecycleState case final state?
+          when state != AppLifecycleState.resumed) {
+        didChangeAppLifecycleState(state);
+      }
+      unawaited(_registerAndroidDisconnectHandler());
+    }
+  }
+
+  Future<void> _loadStores() async {
+    await Future.wait([
+      _profileStore.load(),
+      _certTrustStore.load(),
+      _savedCredentialStore.load(),
+      _quickConnectHistoryStore.load(),
+      _shortcutStore.load(),
+    ]);
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    unawaited(AndroidSessionService.setDisconnectHandler(null));
+    _androidReconnect = null;
+    _shortcutStore.dispose();
     _handshakeSub?.cancel();
     _pendingController?.dispose();
     _activeController?.dispose();
@@ -127,17 +160,76 @@ class _AerRdpAppState extends State<AerRdpApp> {
     super.dispose();
   }
 
-  Future<void> _startConnection(
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    switch (state) {
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.paused:
+      case AppLifecycleState.detached:
+        _androidInBackground = true;
+        _androidResumedAt = null;
+      case AppLifecycleState.resumed:
+        if (_androidInBackground) {
+          _androidInBackground = false;
+          _androidResumedAt = DateTime.now();
+        }
+        unawaited(_checkForAndroidReconnect());
+      case AppLifecycleState.inactive:
+        break;
+    }
+  }
+
+  Future<void> _registerAndroidDisconnectHandler() async {
+    try {
+      await AndroidSessionService.setDisconnectHandler(
+        _disconnectFromNotification,
+      );
+    } on PlatformException catch (error) {
+      debugPrint('Could not check Android session notification: $error');
+    }
+  }
+
+  Future<void> _disconnectFromNotification() async {
+    if (!mounted) return;
+    _androidReconnect = null;
+    if (_reconnecting) {
+      _connectionGeneration++;
+      _reconnecting = false;
+      await _cancelPendingHandshake();
+      return;
+    }
+    final controller = _activeController;
+    if (controller == null) return;
+    try {
+      await controller.disconnect();
+    } finally {
+      if (mounted && _activeController == controller) _endSession();
+    }
+  }
+
+  Future<void> _checkForAndroidReconnect() async {
+    // Consume a queued notification action before starting a replacement session.
+    await _registerAndroidDisconnectHandler();
+    final reconnect = _androidReconnect;
+    if (!mounted ||
+        reconnect == null ||
+        _activeController != null ||
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      return;
+    }
+    await _startConnection(
+      reconnect.profile,
+      ephemeral: reconnect.ephemeral,
+      isReconnect: true,
+      reconnectCredentials: reconnect.credentials,
+    );
+  }
+
+  Future<AuthCredentials?> _loadInitialCredentials(
     ConnectionProfile profile, {
     String? explicitPassword,
     required bool ephemeral,
   }) async {
-    final Size? viewPhysical = View.maybeOf(context)?.physicalSize;
-    final Size mediaSize = MediaQuery.maybeSizeOf(context) ?? Size.zero;
-    final double dpr = MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0;
-
-    await _cancelPendingHandshake();
-
     String? password = explicitPassword;
     String effectiveUsername = profile.username;
     String effectiveDomain = profile.domain;
@@ -163,17 +255,44 @@ class _AerRdpAppState extends State<AerRdpApp> {
       password = await _credentialVault.loadPassword(profile.id);
     }
 
-    final String? pinnedSha256 =
-        _certTrustStore.getPinnedFingerprint(profile.host, profile.port);
+    return (password != null && password.isNotEmpty)
+        ? AuthCredentials(
+            username: effectiveUsername,
+            domain: effectiveDomain.isEmpty ? null : effectiveDomain,
+            password: password,
+          )
+        : null;
+  }
 
-    final AuthCredentials? initialCreds =
-        (password != null && password.isNotEmpty)
-            ? AuthCredentials(
-                username: effectiveUsername,
-                domain: effectiveDomain.isEmpty ? null : effectiveDomain,
-                password: password,
-              )
-            : null;
+  Future<void> _startConnection(
+    ConnectionProfile profile, {
+    String? explicitPassword,
+    required bool ephemeral,
+    bool isReconnect = false,
+    AuthCredentials? reconnectCredentials,
+  }) async {
+    final generation = ++_connectionGeneration;
+    _androidReconnect = null;
+    _reconnecting = isReconnect;
+    final Size? viewPhysical = View.maybeOf(context)?.physicalSize;
+    final Size mediaSize = MediaQuery.maybeSizeOf(context) ?? Size.zero;
+    final double dpr = MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0;
+
+    await _cancelPendingHandshake();
+    // A retry uses the credentials that were accepted by the original session.
+    var credentials = isReconnect
+        ? reconnectCredentials
+        : await _loadInitialCredentials(
+            profile,
+            explicitPassword: explicitPassword,
+            ephemeral: ephemeral,
+          );
+    if (!mounted || generation != _connectionGeneration) return;
+
+    final String? pinnedSha256 = _certTrustStore.getPinnedFingerprint(
+      profile.host,
+      profile.port,
+    );
 
     final int effW;
     final int effH;
@@ -232,19 +351,29 @@ class _AerRdpAppState extends State<AerRdpApp> {
       }).catchError((_) {}),
     );
 
-    final controller = await _sessionClient.connect(
-      ConnectRequest(
-        profile: profile,
-        initialCredentials: initialCreds,
-        pinnedCertSha256: pinnedSha256,
-        effectiveWidth: effW,
-        effectiveHeight: effH,
-        effectiveScaleFactor: effScale,
-        effectiveBandwidthMode: effBw,
-      ),
-    );
+    final RdpSessionController controller;
+    try {
+      controller = await _sessionClient.connect(
+        ConnectRequest(
+          profile: profile,
+          initialCredentials: credentials,
+          pinnedCertSha256: pinnedSha256,
+          effectiveWidth: effW,
+          effectiveHeight: effH,
+          effectiveScaleFactor: effScale,
+          effectiveBandwidthMode: effBw,
+        ),
+      );
+    } catch (error) {
+      if (!isReconnect) rethrow;
+      if (mounted && generation == _connectionGeneration) {
+        _reconnecting = false;
+        _showDisconnectReason('Could not reconnect: $error');
+      }
+      return;
+    }
 
-    if (!mounted) {
+    if (!mounted || generation != _connectionGeneration) {
       controller.dispose();
       return;
     }
@@ -277,12 +406,25 @@ class _AerRdpAppState extends State<AerRdpApp> {
             case SessionPhase.authPrompt:
               if (handedOffToSession) break;
               if (!_handshakeDialogOpen) {
-                unawaited(_promptAuth(profile, controller, state.authReason));
+                unawaited(
+                  _promptAuth(profile, controller, state.authReason, (creds) {
+                    credentials = creds;
+                  }),
+                );
               }
             case SessionPhase.active:
               if (handedOffToSession) break;
               handedOffToSession = true;
               _pendingController = null;
+              _reconnecting = false;
+              if (AndroidSessionService.isSupported && !isReconnect) {
+                _androidResumedAt = null;
+                _androidReconnect = (
+                  profile: profile,
+                  credentials: credentials,
+                  ephemeral: ephemeral,
+                );
+              }
               if (!ephemeral) {
                 unawaited(
                   _profileStore.markConnected(profile.id, DateTime.now().toUtc()),
@@ -298,16 +440,19 @@ class _AerRdpAppState extends State<AerRdpApp> {
             case SessionPhase.disconnected:
               _handshakeSub?.cancel();
               _handshakeSub = null;
-              if (!handedOffToSession) {
-                _pendingController = null;
-                controller.dispose();
-              } else {
-                _endSession();
-              }
-              if (!state.cleanDisconnect && state.disconnectReason.isNotEmpty) {
-                _messengerKey.currentState?.showSnackBar(
-                  SnackBar(content: Text(state.disconnectReason)),
+              if (handedOffToSession) {
+                _onActiveSessionDisconnected(
+                  controller,
+                  state.disconnectReason,
+                  state.cleanDisconnect,
                 );
+              } else {
+                _pendingController = null;
+                _reconnecting = false;
+                controller.dispose();
+                if (!state.cleanDisconnect) {
+                  _showDisconnectReason(state.disconnectReason);
+                }
               }
             case SessionPhase.connecting:
             case SessionPhase.reactivating:
@@ -322,10 +467,11 @@ class _AerRdpAppState extends State<AerRdpApp> {
   }
 
   Future<void> _cancelPendingHandshake() async {
-    await _handshakeSub?.cancel();
+    final sub = _handshakeSub;
     _handshakeSub = null;
     final pending = _pendingController;
     _pendingController = null;
+    await sub?.cancel();
     if (pending != null) {
       await pending.disconnect();
       pending.dispose();
@@ -351,6 +497,7 @@ class _AerRdpAppState extends State<AerRdpApp> {
       ),
     );
     _handshakeDialogOpen = false;
+    if (!mounted || _pendingController != controller) return;
     final effective = decision ?? CertTrustDecision.reject;
     if (effective == CertTrustDecision.trustAlways) {
       await _certTrustStore.trustFingerprint(
@@ -366,6 +513,7 @@ class _AerRdpAppState extends State<AerRdpApp> {
     ConnectionProfile profile,
     RdpSessionController controller,
     String? reason,
+    ValueChanged<AuthCredentials> onCredentialsSubmitted,
   ) async {
     final ctx = _navigatorKey.currentContext;
     if (ctx == null) return;
@@ -384,16 +532,46 @@ class _AerRdpAppState extends State<AerRdpApp> {
       ),
     );
     _handshakeDialogOpen = false;
+    if (!mounted || _pendingController != controller) return;
     if (creds == null) {
+      _reconnecting = false;
       await _cancelPendingHandshake();
       return;
     }
+    onCredentialsSubmitted(creds);
     await controller.submitCredentials(creds);
   }
 
   void _onSessionPageAttached() {
     _handshakeSub?.cancel();
     _handshakeSub = null;
+  }
+
+  void _onActiveSessionDisconnected(
+    RdpSessionController controller,
+    String reason,
+    bool clean,
+  ) {
+    if (_activeController != controller) return;
+    final resumedAt = _androidResumedAt;
+    final canReconnect =
+        !clean &&
+        _androidReconnect != null &&
+        (_androidInBackground ||
+            (resumedAt != null &&
+                DateTime.now().difference(resumedAt) <= _androidResumeGrace));
+    if (!canReconnect) _androidReconnect = null;
+    _endSession();
+    if (canReconnect) {
+      unawaited(_checkForAndroidReconnect());
+    } else if (!clean) {
+      _showDisconnectReason(reason);
+    }
+  }
+
+  void _showDisconnectReason(String reason) {
+    if (reason.isEmpty) return;
+    _messengerKey.currentState?.showSnackBar(SnackBar(content: Text(reason)));
   }
 
   void _endSession() {
@@ -420,41 +598,59 @@ class _AerRdpAppState extends State<AerRdpApp> {
         colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF0B57D0)),
         useMaterial3: true,
       ),
-      home: _activeController != null && _activeProfile != null
-          ? SessionPage(
-              profile: _activeProfile!,
-              controller: _activeController!,
-              certTrustStore: _certTrustStore,
-              initialAudioFormat: _initialAudioFormat,
-              initialWidth: _activeWidth,
-              initialHeight: _activeHeight,
-              onAttached: _onSessionPageAttached,
-              onEnded: _endSession,
-              onDisconnected: (reason, clean) {
-                _endSession();
-                if (!clean && reason.isNotEmpty) {
-                  _messengerKey.currentState?.showSnackBar(
-                    SnackBar(content: Text(reason)),
-                  );
-                }
-              },
-            )
-          : ConnectionCenterPage(
-              profileStore: _profileStore,
-              credentialVault: _credentialVault,
-              certTrustStore: _certTrustStore,
-              savedCredentialStore: _savedCredentialStore,
-              quickConnectHistoryStore: _quickConnectHistoryStore,
-              engineStatus: widget.engineStatus,
-              onConnect: (profile,
-                  {String? explicitPassword, required bool ephemeral}) {
-                _startConnection(
-                  profile,
-                  explicitPassword: explicitPassword,
-                  ephemeral: ephemeral,
-                );
-              },
-            ),
+      home: ListenableBuilder(listenable: _shortcutStore, builder: _buildHome),
+    );
+  }
+
+  Widget _buildHome(BuildContext context, Widget? child) {
+    final controller = _activeController;
+    final profile = _activeProfile;
+    if (controller != null && profile != null) {
+      return SessionPage(
+        key: ValueKey(controller),
+        profile: profile,
+        controller: controller,
+        certTrustStore: _certTrustStore,
+        initialAudioFormat: _initialAudioFormat,
+        initialWidth: _activeWidth,
+        initialHeight: _activeHeight,
+        shortcutLayout: _shortcutStore.layout,
+        onAttached: _onSessionPageAttached,
+        onEnded: _endSession,
+        onDisconnectRequested: () => _androidReconnect = null,
+        onCredentialsSubmitted: (credentials) {
+          final reconnect = _androidReconnect;
+          if (_activeController == controller && reconnect != null) {
+            _androidReconnect = (
+              profile: profile,
+              credentials: credentials,
+              ephemeral: reconnect.ephemeral,
+            );
+          }
+        },
+        onDisconnected: (reason, clean) =>
+            _onActiveSessionDisconnected(controller, reason, clean),
+      );
+    }
+    if (!_shortcutStore.isLoaded) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
+    return ConnectionCenterPage(
+      profileStore: _profileStore,
+      credentialVault: _credentialVault,
+      certTrustStore: _certTrustStore,
+      savedCredentialStore: _savedCredentialStore,
+      quickConnectHistoryStore: _quickConnectHistoryStore,
+      shortcutStore: _shortcutStore,
+      engineStatus: widget.engineStatus,
+      onConnect:
+          (profile, {String? explicitPassword, required bool ephemeral}) {
+            _startConnection(
+              profile,
+              explicitPassword: explicitPassword,
+              ephemeral: ephemeral,
+            );
+          },
     );
   }
 }
