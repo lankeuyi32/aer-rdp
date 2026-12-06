@@ -6,6 +6,9 @@ import android.os.Bundle
 import android.util.Log
 import android.view.Display
 import android.view.WindowManager
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -15,7 +18,13 @@ import kotlin.math.abs
 class MainActivity : FlutterActivity() {
     private val audioChannelName = "dev.aer.rdp/audio"
     private val displayChannelName = "dev.aer.rdp/display"
+    private val sessionKeepAliveChannelName = "dev.aer.rdp/session_keepalive"
     private var audioSink: AudioTrackSink? = null
+    private var immersiveModeEnabled = false
+    private var sessionKeepAliveChannel: MethodChannel? = null
+    private val disconnectListener: () -> Unit = {
+        sessionKeepAliveChannel?.invokeMethod("disconnectRequested", null)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -70,6 +79,16 @@ class MainActivity : FlutterActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, displayChannelName)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "setImmersiveMode" -> {
+                        val enabled = call.argument<Boolean>("enabled")
+                        if (enabled == null) {
+                            result.error("invalid_arguments", "enabled is required", null)
+                        } else {
+                            immersiveModeEnabled = enabled
+                            applyImmersiveMode()
+                            result.success(null)
+                        }
+                    }
                     "setPreferredFrameRate" -> {
                         val fps = (call.argument<Number>("fps")?.toFloat() ?: 0f)
                         applyPreferredFrameRate(fps)
@@ -85,6 +104,56 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+
+        sessionKeepAliveChannel = MethodChannel(messenger, sessionKeepAliveChannelName).apply {
+            setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "start" -> {
+                        try {
+                            RdpSessionService.start(
+                                applicationContext,
+                                call.argument<String>("title"),
+                                call.argument<String>("subtitle"),
+                            )
+                            result.success(null)
+                        } catch (error: IllegalStateException) {
+                            result.error("keep_alive_start_failed", error.message, null)
+                        } catch (error: SecurityException) {
+                            result.error("keep_alive_start_failed", error.message, null)
+                        }
+                    }
+                    "stop" -> {
+                        RdpSessionService.stop()
+                        result.success(null)
+                    }
+                    "takeDisconnectRequest" -> result.success(RdpSessionService.takeDisconnectRequest())
+                    else -> result.notImplemented()
+                }
+            }
+        }
+        RdpSessionService.onDisconnectRequested = disconnectListener
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        sessionKeepAliveChannel?.setMethodCallHandler(null)
+        sessionKeepAliveChannel = null
+        if (RdpSessionService.onDisconnectRequested === disconnectListener) {
+            RdpSessionService.onDisconnectRequested = null
+        }
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    private fun applyImmersiveMode() {
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        val systemBars = WindowInsetsCompat.Type.systemBars()
+        if (immersiveModeEnabled) {
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(systemBars)
+        } else {
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
+            controller.show(systemBars)
+        }
     }
 
     private fun applyPreferredFrameRate(targetFps: Float) {
@@ -139,6 +208,11 @@ class MainActivity : FlutterActivity() {
     override fun onResume() {
         super.onResume()
         audioSink?.onActivityResume()
+    }
+
+    override fun onPostResume() {
+        super.onPostResume()
+        if (immersiveModeEnabled) applyImmersiveMode()
     }
 
     override fun onDestroy() {

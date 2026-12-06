@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show ValueListenable, debugPrint;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
@@ -27,6 +29,7 @@ class SessionCanvas extends StatefulWidget {
     required this.swapButtons,
     this.cursorState,
     this.frameRevision = 0,
+    this.frameRevisionListenable,
     this.touchResetEpoch = 0,
     this.bottomObstruction = 0.0,
     this.targetFps = 60,
@@ -40,9 +43,12 @@ class SessionCanvas extends StatefulWidget {
   final bool swapButtons;
   final CursorState? cursorState;
   final int frameRevision;
+  final ValueListenable<int>? frameRevisionListenable;
   final int touchResetEpoch;
   final double bottomObstruction;
   final int targetFps;
+
+  /// Retained for existing callers. Frame presentation is paced by [targetFps].
   final int? customMaxBandwidthMbps;
   final VoidCallback? onPointerDownFocus;
 
@@ -51,15 +57,15 @@ class SessionCanvas extends StatefulWidget {
 }
 
 class _SessionCanvasState extends State<SessionCanvas> {
-  ui.Image? _frameImage;
-  int _fbWidth = 0;
-  int _fbHeight = 0;
+  final _FrameSurface _frameSurface = _FrameSurface();
+  int _frameSourceGeneration = 0;
   bool _inFlightPull = false;
   bool _pendingPull = false;
   bool _pendingForceFull = false;
-  bool _vsyncCallbackArmed = false;
+  int? _vsyncCallbackId;
   Duration? _lastPullVsyncTs;
-  int _lastPatchBytes = 0;
+  Timer? _frameRetryTimer;
+  bool _loggedFrameError = false;
 
   final Map<int, Offset> _activeTouches = <int, Offset>{};
   final Map<int, DateTime> _touchUpdatedAt = <int, DateTime>{};
@@ -96,7 +102,8 @@ class _SessionCanvasState extends State<SessionCanvas> {
     _virtualCursorInitialized = true;
     _cursorPaintTick = ValueNotifier<int>(0);
     widget.viewportController.addListener(_onViewportChanged);
-    unawaited(_pullFrame(forceFull: true));
+    widget.frameRevisionListenable?.addListener(_scheduleFramePull);
+    _scheduleFramePull(forceFull: true);
   }
 
   @override
@@ -113,9 +120,23 @@ class _SessionCanvasState extends State<SessionCanvas> {
       _ensureCursorCenteredIfNeeded();
       _bumpCursorPaint();
     }
-    if (oldWidget.frameRevision != widget.frameRevision ||
-        oldWidget.controller != widget.controller) {
-      _scheduleFramePull(forceFull: oldWidget.controller != widget.controller);
+    final bool revisionListenableChanged =
+        oldWidget.frameRevisionListenable != widget.frameRevisionListenable;
+    if (revisionListenableChanged) {
+      oldWidget.frameRevisionListenable?.removeListener(_scheduleFramePull);
+      widget.frameRevisionListenable?.addListener(_scheduleFramePull);
+    }
+    if (oldWidget.controller != widget.controller) {
+      _frameSourceGeneration++;
+      _frameRetryTimer?.cancel();
+      _frameRetryTimer = null;
+      _lastPullVsyncTs = null;
+      _loggedFrameError = false;
+      _frameSurface.clear();
+      _scheduleFramePull(forceFull: true);
+    } else if (revisionListenableChanged ||
+        oldWidget.frameRevision != widget.frameRevision) {
+      _scheduleFramePull();
     }
   }
 
@@ -184,8 +205,14 @@ class _SessionCanvasState extends State<SessionCanvas> {
     _pointerLongPressTimer?.cancel();
     _pointerLongPressTimer = null;
     widget.viewportController.removeListener(_onViewportChanged);
+    widget.frameRevisionListenable?.removeListener(_scheduleFramePull);
+    _frameRetryTimer?.cancel();
+    final int? callback = _vsyncCallbackId;
+    if (callback != null) {
+      SchedulerBinding.instance.cancelFrameCallbackWithId(callback);
+    }
     _cursorPaintTick.dispose();
-    _frameImage?.dispose();
+    _frameSurface.dispose();
     super.dispose();
   }
 
@@ -195,215 +222,135 @@ class _SessionCanvasState extends State<SessionCanvas> {
     }
   }
 
-  int _computeMinIntervalUs() {
-    final int fps = widget.targetFps.clamp(15, 120);
-    int minIntervalUs = (1000000 / fps).round();
-    final int? customMbps = widget.customMaxBandwidthMbps;
-    if (customMbps != null && customMbps > 0 && _lastPatchBytes > 0) {
-      final int approxWireBits = (_lastPatchBytes * 8) ~/ 6;
-      final int bwIntervalUs =
-          (approxWireBits / customMbps).round().clamp(0, 100000);
-      if (bwIntervalUs > minIntervalUs) {
-        minIntervalUs = bwIntervalUs;
-      }
-    }
-    return minIntervalUs;
+  void _scheduleFramePull({bool forceFull = false}) {
+    _pendingPull = true;
+    _pendingForceFull |= forceFull;
+    _armVsync();
   }
 
-  void _scheduleFramePull({bool forceFull = false}) {
-    if (!mounted) return;
-    if (_inFlightPull) {
-      _pendingPull = true;
-      if (forceFull) {
-        _pendingForceFull = true;
-      }
+  void _armVsync() {
+    if (!mounted ||
+        !_pendingPull ||
+        _inFlightPull ||
+        _vsyncCallbackId != null ||
+        _frameRetryTimer != null) {
       return;
     }
-    if (forceFull || _lastPullVsyncTs == null) {
-      unawaited(_pullFrame(forceFull: forceFull));
-      return;
-    }
-    if (_vsyncCallbackArmed) {
-      return;
-    }
-    _vsyncCallbackArmed = true;
-    SchedulerBinding.instance.scheduleFrameCallback(_onVsyncTick);
+    _vsyncCallbackId = SchedulerBinding.instance.scheduleFrameCallback(
+      _onVsyncTick,
+    );
   }
 
   void _onVsyncTick(Duration timeStamp) {
-    _vsyncCallbackArmed = false;
+    _vsyncCallbackId = null;
     if (!mounted) return;
-    if (_inFlightPull) {
-      _pendingPull = true;
-      return;
-    }
     final Duration? prevTs = _lastPullVsyncTs;
-    final int minIntervalUs = _computeMinIntervalUs();
-    if (prevTs != null) {
+    final int fps = widget.targetFps.clamp(15, 120);
+    final int minIntervalUs = (1000000 / fps).round();
+    if (!_pendingForceFull && prevTs != null) {
       final int elapsedUs = (timeStamp - prevTs).inMicroseconds;
-      // Guard against non-monotonic timestamps across test bindings; allow >= 85% of vsync budget so 60fps doesn't skip every other 60Hz tick.
+      // Leave room for vsync jitter so a nominal 60 Hz tick can serve 60 FPS.
       if (elapsedUs >= 0 && elapsedUs < (minIntervalUs * 85) ~/ 100) {
-        _vsyncCallbackArmed = true;
-        SchedulerBinding.instance.scheduleFrameCallback(_onVsyncTick);
+        _armVsync();
         return;
       }
     }
     _lastPullVsyncTs = timeStamp;
-    final bool nextFull = _pendingForceFull;
+    final bool forceFull = _pendingForceFull;
     _pendingForceFull = false;
-    unawaited(_pullFrame(forceFull: nextFull, recordedTs: timeStamp));
+    _pendingPull = false;
+    unawaited(_pullFrame(forceFull: forceFull));
   }
 
-  Future<void> _pullFrame({bool forceFull = false, Duration? recordedTs}) async {
-    if (_inFlightPull) {
-      _pendingPull = true;
-      if (forceFull) {
-        _pendingForceFull = true;
-      }
-      return;
-    }
+  Future<void> _pullFrame({required bool forceFull}) async {
     _inFlightPull = true;
-    if (recordedTs != null) {
-      _lastPullVsyncTs = recordedTs;
-    } else if (SchedulerBinding.instance.schedulerPhase !=
-        SchedulerPhase.idle) {
-      _lastPullVsyncTs = SchedulerBinding.instance.currentFrameTimeStamp;
-    } else {
-      _lastPullVsyncTs ??= Duration.zero;
-    }
-    int lastPatchBytes = 0;
+    final int generation = _frameSourceGeneration;
+    final controller = widget.controller;
+    bool isCurrent() => mounted && generation == _frameSourceGeneration;
+
     try {
-      final bool requestFull = forceFull || _frameImage == null;
-      final patch =
-          await widget.controller.takeFramePatch(forceFull: requestFull);
-      if (patch != null &&
-          mounted &&
-          patch.fbWidth > 0 &&
-          patch.fbHeight > 0 &&
-          patch.w > 0 &&
-          patch.h > 0) {
-        lastPatchBytes = patch.rgbaBytes.length;
-        final ui.Image? nextImage = await _composePatchGpu(patch);
-        if (nextImage != null) {
-          if (mounted) {
-            final old = _frameImage;
-            setState(() {
-              _frameImage = nextImage;
-            });
-            if (!identical(old, nextImage)) {
-              old?.dispose();
-            }
-          } else {
-            nextImage.dispose();
-          }
+      final previous = _frameSurface.frame;
+      final bool requestFull = forceFull || previous == null;
+      final patch = await controller.takeFramePatch(forceFull: requestFull);
+      if (!isCurrent() || patch == null) return;
+      final int byteLength = patch.w * patch.h * 4;
+      if (patch.x < 0 ||
+          patch.y < 0 ||
+          patch.w <= 0 ||
+          patch.h <= 0 ||
+          patch.x + patch.w > patch.fbWidth ||
+          patch.y + patch.h > patch.fbHeight ||
+          patch.rgbaBytes.length < byteLength) {
+        throw StateError('Invalid framebuffer patch bounds or pixel data');
+      }
+
+      final bool coversFrame =
+          patch.x == 0 &&
+          patch.y == 0 &&
+          patch.w == patch.fbWidth &&
+          patch.h == patch.fbHeight;
+      final _FrameGrid frame;
+      final changedTiles = <int>{};
+      if (coversFrame) {
+        frame = _FrameGrid(
+          patch.fbWidth,
+          patch.fbHeight,
+          Uint8List.sublistView(patch.rgbaBytes, 0, byteLength),
+        );
+        changedTiles.addAll(Iterable<int>.generate(frame.tileCount));
+      } else {
+        if (requestFull ||
+            patch.isFullFrame ||
+            previous.width != patch.fbWidth ||
+            previous.height != patch.fbHeight) {
+          throw StateError('Framebuffer patch requires a full frame');
+        }
+        frame = previous;
+        frame.applyPatch(patch, changedTiles);
+      }
+
+      final images = await Future.wait(
+        changedTiles.map(frame.decodeTile),
+        cleanUp: (image) => image.dispose(),
+      );
+      if (!isCurrent()) {
+        for (final image in images) {
+          image.dispose();
+        }
+        return;
+      }
+
+      _frameSurface.publish(frame, changedTiles, images);
+      if (previous?.width != frame.width || previous?.height != frame.height) {
+        widget.viewportController.setRemoteSize(frame.width, frame.height);
+        if (previous == null ||
+            !_virtualCursorInitialized ||
+            _virtualCursorX >= frame.width ||
+            _virtualCursorY >= frame.height) {
+          _virtualCursorX = frame.width / 2.0;
+          _virtualCursorY = frame.height / 2.0;
+          _virtualCursorInitialized = true;
+          _bumpCursorPaint();
         }
       }
+      _loggedFrameError = false;
+    } catch (error, stackTrace) {
+      if (isCurrent()) {
+        if (!_loggedFrameError) {
+          debugPrint('RDP frame update failed: $error\n$stackTrace');
+          _loggedFrameError = true;
+        }
+        _pendingPull = true;
+        _pendingForceFull = true;
+        _frameRetryTimer = Timer(const Duration(milliseconds: 250), () {
+          _frameRetryTimer = null;
+          _armVsync();
+        });
+      }
     } finally {
-      _lastPatchBytes = lastPatchBytes;
       _inFlightPull = false;
-      if (_pendingPull && mounted) {
-        final bool nextFull = _pendingForceFull;
-        _pendingPull = false;
-        _pendingForceFull = false;
-        _scheduleFramePull(forceFull: nextFull);
-      }
+      _armVsync();
     }
-  }
-
-  Future<ui.Image?> _composePatchGpu(FramePatch patch) async {
-    final bool sizeChanged =
-        _fbWidth != patch.fbWidth || _fbHeight != patch.fbHeight;
-    if (sizeChanged) {
-      final bool firstSetup = _fbWidth == 0 || _fbHeight == 0;
-      _fbWidth = patch.fbWidth;
-      _fbHeight = patch.fbHeight;
-      widget.viewportController.setRemoteSize(_fbWidth, _fbHeight);
-      if (firstSetup ||
-          !_virtualCursorInitialized ||
-          _virtualCursorX >= _fbWidth ||
-          _virtualCursorY >= _fbHeight) {
-        _virtualCursorX = _fbWidth / 2.0;
-        _virtualCursorY = _fbHeight / 2.0;
-        _virtualCursorInitialized = true;
-      }
-    }
-
-    final int neededBytes = patch.w * patch.h * 4;
-    if (patch.rgbaBytes.length < neededBytes) {
-      return null;
-    }
-    final Uint8List exactRgba = patch.rgbaBytes.length == neededBytes
-        ? patch.rgbaBytes
-        : Uint8List.sublistView(patch.rgbaBytes, 0, neededBytes);
-
-    if (patch.isFullFrame &&
-        patch.x == 0 &&
-        patch.y == 0 &&
-        patch.w == patch.fbWidth &&
-        patch.h == patch.fbHeight) {
-      return _decodeRgbaImage(exactRgba, patch.fbWidth, patch.fbHeight);
-    }
-
-    final ui.Image subImage =
-        await _decodeRgbaImage(exactRgba, patch.w, patch.h);
-    final ui.Image? baseImage = !sizeChanged ? _frameImage : null;
-    final ui.PictureRecorder recorder = ui.PictureRecorder();
-    final Canvas canvas = Canvas(
-      recorder,
-      Rect.fromLTWH(
-        0,
-        0,
-        patch.fbWidth.toDouble(),
-        patch.fbHeight.toDouble(),
-      ),
-    );
-    if (baseImage != null &&
-        baseImage.width == patch.fbWidth &&
-        baseImage.height == patch.fbHeight) {
-      canvas.drawImage(
-        baseImage,
-        Offset.zero,
-        Paint()
-          ..blendMode = BlendMode.src
-          ..filterQuality = FilterQuality.none,
-      );
-    } else {
-      canvas.drawRect(
-        Rect.fromLTWH(
-          0,
-          0,
-          patch.fbWidth.toDouble(),
-          patch.fbHeight.toDouble(),
-        ),
-        Paint()..color = const Color(0xFF000000),
-      );
-    }
-    canvas.drawImage(
-      subImage,
-      Offset(patch.x.toDouble(), patch.y.toDouble()),
-      Paint()
-        ..blendMode = BlendMode.src
-        ..filterQuality = FilterQuality.none,
-    );
-    final ui.Picture picture = recorder.endRecording();
-    try {
-      return await picture.toImage(patch.fbWidth, patch.fbHeight);
-    } finally {
-      picture.dispose();
-      subImage.dispose();
-    }
-  }
-
-  Future<ui.Image> _decodeRgbaImage(Uint8List rgba, int width, int height) {
-    final Completer<ui.Image> completer = Completer<ui.Image>();
-    ui.decodeImageFromPixels(
-      rgba,
-      width,
-      height,
-      ui.PixelFormat.rgba8888,
-      completer.complete,
-    );
-    return completer.future;
   }
 
   int _primaryButtonMask() =>
@@ -1045,7 +992,7 @@ class _SessionCanvasState extends State<SessionCanvas> {
                 builder: (context, tick, _) {
                   return CustomPaint(
                     painter: _SessionPainter(
-                      image: _frameImage,
+                      frameSurface: _frameSurface,
                       displayRect: displayRect,
                       showVirtualCursor: widget.inputMode == InputMode.pointer,
                       virtualCursorX: _virtualCursorX,
@@ -1066,9 +1013,157 @@ class _SessionCanvasState extends State<SessionCanvas> {
   }
 }
 
+class _FrameGrid {
+  _FrameGrid(this.width, this.height, this._rgba)
+    : _columns = (width + _tileSide - 1) ~/ _tileSide {
+    final int rows = (height + _tileSide - 1) ~/ _tileSide;
+    _images = List<ui.Image?>.filled(_columns * rows, null);
+  }
+
+  static const int _tileSide = 256;
+  static const int _gutter = 1;
+  final int width;
+  final int height;
+  final Uint8List _rgba;
+  final int _columns;
+  late final List<ui.Image?> _images;
+
+  int get tileCount => _images.length;
+
+  Rect _tileBounds(int index) {
+    final int x = (index % _columns) * _tileSide;
+    final int y = (index ~/ _columns) * _tileSide;
+    return Rect.fromLTRB(
+      x.toDouble(),
+      y.toDouble(),
+      math.min(x + _tileSide, width).toDouble(),
+      math.min(y + _tileSide, height).toDouble(),
+    );
+  }
+
+  Rect _sampleBounds(Rect bounds) => bounds
+      .inflate(_gutter.toDouble())
+      .intersect(Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()));
+
+  void applyPatch(FramePatch patch, Set<int> changedTiles) {
+    final int rowBytes = patch.w * 4;
+    for (int row = 0; row < patch.h; row++) {
+      final int offset = ((patch.y + row) * width + patch.x) * 4;
+      _rgba.setRange(
+        offset,
+        offset + rowBytes,
+        patch.rgbaBytes,
+        row * rowBytes,
+      );
+    }
+
+    // Update tiles that sample the changed pixels through their gutters, too.
+    final int left = math.max(0, patch.x - _gutter) ~/ _tileSide;
+    final int top = math.max(0, patch.y - _gutter) ~/ _tileSide;
+    final int right =
+        math.min(width - 1, patch.x + patch.w - 1 + _gutter) ~/ _tileSide;
+    final int bottom =
+        math.min(height - 1, patch.y + patch.h - 1 + _gutter) ~/ _tileSide;
+    for (int y = top; y <= bottom; y++) {
+      for (int x = left; x <= right; x++) {
+        changedTiles.add(y * _columns + x);
+      }
+    }
+  }
+
+  Future<ui.Image> decodeTile(int index) async {
+    final Rect sample = _sampleBounds(_tileBounds(index));
+    final int tileWidth = sample.width.toInt();
+    final int tileHeight = sample.height.toInt();
+    final int rowBytes = tileWidth * 4;
+    final int start = (sample.top.toInt() * width + sample.left.toInt()) * 4;
+    final pixels = Uint8List(rowBytes * tileHeight);
+    for (int row = 0; row < tileHeight; row++) {
+      final int dst = row * rowBytes;
+      pixels.setRange(dst, dst + rowBytes, _rgba, start + row * width * 4);
+    }
+    final buffer = await ui.ImmutableBuffer.fromUint8List(pixels);
+    try {
+      final descriptor = ui.ImageDescriptor.raw(
+        buffer,
+        width: tileWidth,
+        height: tileHeight,
+        pixelFormat: ui.PixelFormat.rgba8888,
+      );
+      try {
+        final codec = await descriptor.instantiateCodec();
+        try {
+          return (await codec.getNextFrame()).image;
+        } finally {
+          codec.dispose();
+        }
+      } finally {
+        descriptor.dispose();
+      }
+    } finally {
+      buffer.dispose();
+    }
+  }
+
+  void paint(Canvas canvas, Rect displayRect) {
+    final paint = Paint()
+      ..filterQuality = FilterQuality.low
+      ..isAntiAlias = false;
+    canvas.save();
+    canvas.translate(displayRect.left, displayRect.top);
+    canvas.scale(displayRect.width / width, displayRect.height / height);
+    for (int i = 0; i < tileCount; i++) {
+      final image = _images[i];
+      if (image == null) continue;
+      final bounds = _tileBounds(i);
+      canvas.save();
+      // Use the same transform and hard clip for shared edges. The extra sample
+      // pixels let bilinear filtering see the neighboring tile at those edges.
+      canvas.clipRect(bounds, doAntiAlias: false);
+      canvas.drawImage(image, _sampleBounds(bounds).topLeft, paint);
+      canvas.restore();
+    }
+    canvas.restore();
+  }
+
+  void dispose() {
+    for (final image in _images) {
+      image?.dispose();
+    }
+  }
+}
+
+class _FrameSurface extends ChangeNotifier {
+  _FrameGrid? frame;
+
+  void publish(_FrameGrid next, Set<int> changedTiles, List<ui.Image> images) {
+    int imageIndex = 0;
+    for (final tileIndex in changedTiles) {
+      next._images[tileIndex]?.dispose();
+      next._images[tileIndex] = images[imageIndex++];
+    }
+    final previous = frame;
+    frame = next;
+    if (!identical(previous, next)) previous?.dispose();
+    notifyListeners();
+  }
+
+  void clear() {
+    frame?.dispose();
+    frame = null;
+    notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    frame?.dispose();
+    super.dispose();
+  }
+}
+
 class _SessionPainter extends CustomPainter {
-  const _SessionPainter({
-    required this.image,
+  _SessionPainter({
+    required this.frameSurface,
     required this.displayRect,
     required this.showVirtualCursor,
     required this.virtualCursorX,
@@ -1077,9 +1172,9 @@ class _SessionPainter extends CustomPainter {
     required this.remoteWidth,
     required this.remoteHeight,
     required this.paintTick,
-  });
+  }) : super(repaint: frameSurface);
 
-  final ui.Image? image;
+  final _FrameSurface frameSurface;
   final Rect displayRect;
   final bool showVirtualCursor;
   final double virtualCursorX;
@@ -1096,19 +1191,8 @@ class _SessionPainter extends CustomPainter {
       Paint()..color = const Color(0xFF000000),
     );
 
-    if (image != null && !displayRect.isEmpty) {
-      final src = Rect.fromLTWH(
-        0,
-        0,
-        image!.width.toDouble(),
-        image!.height.toDouble(),
-      );
-      canvas.drawImageRect(
-        image!,
-        src,
-        displayRect,
-        Paint()..filterQuality = FilterQuality.low,
-      );
+    if (!displayRect.isEmpty) {
+      frameSurface.frame?.paint(canvas, displayRect);
     }
 
     // Draw compact, crisp Windows-style mouse pointer arrow in Pointer/Trackpad mode.
@@ -1165,12 +1249,14 @@ class _SessionPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _SessionPainter oldDelegate) {
-    return oldDelegate.image != image ||
+    return oldDelegate.frameSurface != frameSurface ||
         oldDelegate.displayRect != displayRect ||
         oldDelegate.showVirtualCursor != showVirtualCursor ||
         oldDelegate.virtualCursorX != virtualCursorX ||
         oldDelegate.virtualCursorY != virtualCursorY ||
         oldDelegate.cursorDragging != cursorDragging ||
+        oldDelegate.remoteWidth != remoteWidth ||
+        oldDelegate.remoteHeight != remoteHeight ||
         oldDelegate.paintTick != paintTick;
   }
 }

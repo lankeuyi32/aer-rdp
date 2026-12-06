@@ -495,7 +495,7 @@ void main() {
         password: 'testpass',
       );
       await enterSessionHandlingPrompts(tester, profileName: 'StickyCtrlHost');
-      await openCommandBarAndTap(tester, AerKeys.commandBarKeyboard);
+      await toggleSoftKeyboard(tester);
 
       final Finder bar = find.byKey(AerKeys.specialKeyBar);
       expect(bar, findsOneWidget);
@@ -547,7 +547,7 @@ void main() {
         tester,
         profileName: 'ModifierDisconnectHost',
       );
-      await openCommandBarAndTap(tester, AerKeys.commandBarKeyboard);
+      await toggleSoftKeyboard(tester);
       await openCommandBarAndTap(tester, AerKeys.commandBarDisconnect);
       expect(find.byKey(AerKeys.connectionCenterPage), findsOneWidget);
     });
@@ -563,7 +563,7 @@ void main() {
         password: 'testpass',
       );
       await enterSessionHandlingPrompts(tester, profileName: 'EmojiImeHost');
-      await openCommandBarAndTap(tester, AerKeys.commandBarKeyboard);
+      await toggleSoftKeyboard(tester);
       tester.testTextInput.enterText('');
       tester.testTextInput.enterText('🚀👨‍👩‍👧');
       await tester.pumpAndSettle();
@@ -612,7 +612,7 @@ void main() {
         password: 'testpass',
       );
       await enterSessionHandlingPrompts(tester, profileName: 'iPadRotateHost');
-      await openCommandBarAndTap(tester, AerKeys.commandBarKeyboard);
+      await toggleSoftKeyboard(tester);
 
       await tester.binding.setSurfaceSize(const Size(768, 1024));
       await tester.pumpAndSettle();

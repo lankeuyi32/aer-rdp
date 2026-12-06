@@ -1,4 +1,5 @@
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use ironrdp_connector::connection_activation::ConnectionActivationState;
 use ironrdp_connector::{
@@ -276,7 +277,15 @@ pub async fn connect_and_activate(
     loop {
         let addr_str = format!("{}:{}", config.host, config.port);
         let tcp_stream = TcpStream::connect(&addr_str).await?;
-        let _ = tcp_stream.set_nodelay(true);
+        if let Err(err) = tcp_stream.set_nodelay(true) {
+            warn!(error = %err, "failed to enable TCP_NODELAY");
+        }
+        let keepalive = socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(30))
+            .with_interval(Duration::from_secs(10));
+        if let Err(err) = socket2::SockRef::from(&tcp_stream).set_tcp_keepalive(&keepalive) {
+            warn!(error = %err, "failed to configure TCP keepalive");
+        }
         let client_addr = tcp_stream.local_addr()?;
 
         let connector_cfg = build_connector_config(config, &current_creds, attempt_sec);

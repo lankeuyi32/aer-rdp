@@ -102,9 +102,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.tap(find.byKey(AerKeys.commandBarPill));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(AerKeys.commandBarKeyboard));
+      await tester.tap(find.byKey(AerKeys.specialKeyBarKeyboardToggle));
       await tester.pumpAndSettle();
       return controller;
     }

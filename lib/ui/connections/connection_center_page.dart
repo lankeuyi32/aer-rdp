@@ -8,11 +8,13 @@ import '../../services/credential_vault.dart';
 import '../../services/profile_store.dart';
 import '../../services/quick_connect_history_store.dart';
 import '../../services/saved_credential_store.dart';
+import '../../services/shortcut_store.dart';
 import '../aer_keys.dart';
 import '../common/adaptive_dialog.dart';
 import 'credential_vault_dialog.dart';
 import 'profile_form_dialog.dart';
 import 'quick_connect_dialog.dart';
+import 'shortcut_editor_dialog.dart';
 
 typedef ConnectProfileCallback = void Function(
   ConnectionProfile profile, {
@@ -28,6 +30,7 @@ class ConnectionCenterPage extends StatefulWidget {
     required this.certTrustStore,
     this.savedCredentialStore,
     this.quickConnectHistoryStore,
+    this.shortcutStore,
     required this.engineStatus,
     required this.onConnect,
   });
@@ -37,6 +40,7 @@ class ConnectionCenterPage extends StatefulWidget {
   final CertTrustStore certTrustStore;
   final SavedCredentialStore? savedCredentialStore;
   final QuickConnectHistoryStore? quickConnectHistoryStore;
+  final ShortcutStore? shortcutStore;
   final String engineStatus;
   final ConnectProfileCallback onConnect;
 
@@ -48,6 +52,7 @@ class _ConnectionCenterPageState extends State<ConnectionCenterPage> {
   final TextEditingController _searchCtrl = TextEditingController();
   late SavedCredentialStore _fallbackCredentialStore;
   late QuickConnectHistoryStore _fallbackHistoryStore;
+  final ShortcutStore _fallbackShortcutStore = ShortcutStore.inMemory();
   String _searchQuery = '';
   String? _selectedProfileId;
   String? _expandedCardId;
@@ -101,6 +106,7 @@ class _ConnectionCenterPageState extends State<ConnectionCenterPage> {
     _historyStore.removeListener(_onStoreChanged);
     _fallbackCredentialStore.dispose();
     _fallbackHistoryStore.dispose();
+    _fallbackShortcutStore.dispose();
     _searchCtrl.dispose();
     super.dispose();
   }
@@ -123,6 +129,14 @@ class _ConnectionCenterPageState extends State<ConnectionCenterPage> {
           _historyStore.detachCredentialId(deletedId);
         },
       ),
+    );
+  }
+
+  Future<void> _openShortcutEditor() {
+    final store = widget.shortcutStore ?? _fallbackShortcutStore;
+    return showDialog<void>(
+      context: context,
+      builder: (_) => ShortcutEditorDialog(shortcutStore: store),
     );
   }
 
@@ -538,6 +552,13 @@ class _ConnectionCenterPageState extends State<ConnectionCenterPage> {
             icon: const Icon(Icons.key_outlined),
             tooltip: '凭据与密钥库',
             onPressed: _openCredentialVault,
+          ),
+          IconButton(
+            key: AerKeys.shortcutEditorButton,
+            visualDensity: VisualDensity.compact,
+            icon: const Icon(Icons.keyboard_outlined),
+            tooltip: '快捷键编辑',
+            onPressed: _openShortcutEditor,
           ),
           IconButton(
             key: AerKeys.importProfilesButton,

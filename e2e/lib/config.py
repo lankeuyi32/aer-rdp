@@ -61,7 +61,7 @@ CANONICAL_FLUTTER_KEYS: tuple[str, ...] = (
     "command_bar_pill",
     "command_bar_disconnect",
     "command_bar_input_mode",
-    "command_bar_keyboard",
+    "special_key_bar_keyboard_toggle",
     "command_bar_mute",
     "command_bar_zoom_reset",
     "special_key_bar",

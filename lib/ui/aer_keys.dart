@@ -15,6 +15,19 @@ abstract final class AerKeys {
       ValueKey<String>('export_profiles_button');
   static const ValueKey<String> credentialVaultButton =
       ValueKey<String>('credential_vault_button');
+  static const shortcutEditorButton = ValueKey<String>('shortcut_editor_button');
+  static const shortcutEditorDialog = ValueKey<String>('shortcut_editor_dialog');
+  static const shortcutEditorAddButton = ValueKey<String>('shortcut_editor_add');
+  static const shortcutEditorSaveButton = ValueKey<String>('shortcut_editor_save');
+  static const shortcutEditorCancelButton = ValueKey<String>('shortcut_editor_cancel');
+  static const shortcutEditorResetButton = ValueKey<String>('shortcut_editor_reset');
+  static const shortcutItemDialog = ValueKey<String>('shortcut_item_dialog');
+  static const shortcutItemLabel = ValueKey<String>('shortcut_item_label');
+  static const shortcutItemMainKey = ValueKey<String>('shortcut_item_main_key');
+  static const shortcutItemSaveButton = ValueKey<String>('shortcut_item_save');
+  static const shortcutKeyPickerDialog = ValueKey<String>('shortcut_key_picker');
+
+  static ValueKey<String> shortcutItemRow(String id) => ValueKey('shortcut_item_$id');
   static const ValueKey<String> adaptiveDialogCard =
       ValueKey<String>('adaptive_dialog_card');
   static const ValueKey<String> credentialVaultDialog =
@@ -58,6 +71,8 @@ abstract final class AerKeys {
       ValueKey<String>('profile_form_audio');
   static const ValueKey<String> profileFormInputMode =
       ValueKey<String>('profile_form_input_mode');
+  static const ValueKey<String> profileFormStretchToFill =
+      ValueKey<String>('profile_form_stretch_to_fill');
   static const ValueKey<String> profileFormFps =
       ValueKey<String>('profile_form_fps');
   static const ValueKey<String> profileFormBandwidth =

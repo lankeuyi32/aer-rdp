@@ -293,7 +293,8 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(AerKeys.commandBarPill));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(AerKeys.commandBarKeyboard));
+      expect(find.byKey(AerKeys.commandBarKeyboard), findsNothing);
+      await tester.tap(find.byKey(AerKeys.specialKeyBarKeyboardToggle));
       await tester.pumpAndSettle();
       expect(find.byKey(AerKeys.specialKeyBar), findsOneWidget);
 

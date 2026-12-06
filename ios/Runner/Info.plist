@@ -24,6 +24,8 @@
 	<string>????</string>
 	<key>CFBundleVersion</key>
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>
@@ -53,10 +55,6 @@
 	<true/>
 	<key>UIRequiresFullScreen</key>
 	<false/>
-	<key>UIBackgroundModes</key>
-	<array>
-		<string>audio</string>
-	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>aer-rdp requires local network access to connect to remote desktop hosts on your LAN.</string>
 	<key>UILaunchStoryboardName</key>

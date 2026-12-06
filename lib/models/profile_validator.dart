@@ -234,6 +234,7 @@ abstract final class ProfileValidator {
       if (rawDisplay is! Map<String, dynamic>) {
         errors.add('$prefix.displayConfig: must be an object.');
       } else {
+        final displayErrorCount = errors.length;
         final DisplayMode? dMode = DisplayMode.fromJson(rawDisplay['mode']);
         if (dMode == null) {
           errors.add(
@@ -266,70 +267,35 @@ abstract final class ProfileValidator {
           );
         }
 
-        int targetFps = 60;
-        bool fpsOk = true;
-        if (rawDisplay.containsKey('targetFps') &&
-            rawDisplay['targetFps'] != null) {
-          final Object? rawFps = rawDisplay['targetFps'];
-          if (rawFps is! int || rawFps < 15 || rawFps > 120) {
-            errors.add(
-              '$prefix.displayConfig.targetFps: must be integer in [15, 120], got $rawFps.',
-            );
-            fpsOk = false;
-          } else {
-            targetFps = rawFps;
-          }
-        }
-
-        BandwidthMode bwMode = BandwidthMode.balanced;
-        bool bwModeOk = true;
-        if (rawDisplay.containsKey('bandwidthMode') &&
-            rawDisplay['bandwidthMode'] != null) {
-          final BandwidthMode? parsedBw =
-              BandwidthMode.fromJson(rawDisplay['bandwidthMode']);
-          if (parsedBw == null) {
-            errors.add(
-              '$prefix.displayConfig.bandwidthMode: invalid value "${rawDisplay['bandwidthMode']}".',
-            );
-            bwModeOk = false;
-          } else {
-            bwMode = parsedBw;
-          }
-        }
-
-        int maxBwMbps = 15;
-        bool maxBwOk = true;
-        if (rawDisplay.containsKey('maxBandwidthMbps') &&
-            rawDisplay['maxBandwidthMbps'] != null) {
-          final Object? rawMaxBw = rawDisplay['maxBandwidthMbps'];
-          if (rawMaxBw is! int || rawMaxBw < 1 || rawMaxBw > 200) {
-            errors.add(
-              '$prefix.displayConfig.maxBandwidthMbps: must be integer in [1, 200], got $rawMaxBw.',
-            );
-            maxBwOk = false;
-          } else {
-            maxBwMbps = rawMaxBw;
-          }
-        }
-
-        if (dMode != null &&
-            w is int &&
-            h is int &&
-            s is num &&
-            oLock != null &&
-            fpsOk &&
-            bwModeOk &&
-            maxBwOk) {
-          displayConfig = DisplayConfig(
-            mode: dMode,
-            width: w,
-            height: h,
-            scale: s.toDouble(),
-            orientationLock: oLock,
-            targetFps: targetFps,
-            bandwidthMode: bwMode,
-            maxBandwidthMbps: maxBwMbps,
+        final Object? rawFps = rawDisplay['targetFps'];
+        if (rawFps != null && (rawFps is! int || rawFps < 15 || rawFps > 120)) {
+          errors.add(
+            '$prefix.displayConfig.targetFps: must be integer in [15, 120], got $rawFps.',
           );
+        }
+
+        final Object? rawBwMode = rawDisplay['bandwidthMode'];
+        if (rawBwMode != null && BandwidthMode.fromJson(rawBwMode) == null) {
+          errors.add(
+            '$prefix.displayConfig.bandwidthMode: invalid value "$rawBwMode".',
+          );
+        }
+
+        final Object? rawMaxBw = rawDisplay['maxBandwidthMbps'];
+        if (rawMaxBw != null &&
+            (rawMaxBw is! int || rawMaxBw < 1 || rawMaxBw > 200)) {
+          errors.add(
+            '$prefix.displayConfig.maxBandwidthMbps: must be integer in [1, 200], got $rawMaxBw.',
+          );
+        }
+
+        if (rawDisplay.containsKey('stretchToFill') &&
+            rawDisplay['stretchToFill'] is! bool) {
+          errors.add('$prefix.displayConfig.stretchToFill: must be a boolean.');
+        }
+
+        if (errors.length == displayErrorCount) {
+          displayConfig = DisplayConfig.fromJson(rawDisplay);
         }
       }
 

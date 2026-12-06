@@ -28,7 +28,9 @@
 - **iPadOS Permissions & Capabilities (`ios/Runner/Info.plist`)**:
   - `UIApplicationSupportsIndirectInputEvents = true` & `UISupportsIndirectInputEvents = true`
   - `UIRequiresFullScreen = false` (supports Split View & Slide Over)
-  - `UIBackgroundModes = ["audio"]`
+  - Audio pauses when the app enters the background.
+  - `ITSAppUsesNonExemptEncryption = false`
+  - The Runner bundle includes `PrivacyInfo.xcprivacy`. Flutter and plugins supply their own required-reason API declarations where applicable.
   - `UISupportedInterfaceOrientations~ipad` lists all 4 orientations
   - `NSLocalNetworkUsageDescription` declared for LAN RDP host connectivity
 
@@ -75,6 +77,25 @@
    - Connection Center renders Master-Detail split in landscape/portrait (`>= 600dp`) and single-pane in Split View (`507pt`) / Slide Over (`320pt`).
    - Hardware keyboard `Cmd`/`Option`/`F1-F12`/`Esc`/`Tab`/arrows and indirect trackpad hover/scroll/pinch zoom function in session.
    - Local `rdpsnd` audio plays via `AVAudioEngine` and resumes cleanly across route changes / interruptions.
+
+## Signed App Store Build in GitHub Actions
+
+Add the following repository settings under **Settings → Secrets and variables → Actions**.
+
+| Type | Name | Required | Value |
+| --- | --- | --- | --- |
+| Secret | `APPLE_DISTRIBUTION_P12_BASE64` | Signed build | Base64-encoded Apple Distribution `.p12` containing the certificate and its private key |
+| Secret | `APPLE_DISTRIBUTION_P12_PASSWORD` | Signed build | Password used to export the `.p12` |
+| Secret | `APPLE_APP_STORE_PROFILE_BASE64` | Signed build | Base64-encoded App Store Connect `.mobileprovision` for the App ID and distribution certificate |
+| Secret | `ASC_API_KEY_ID` | Upload only | App Store Connect team API key ID |
+| Secret | `ASC_API_ISSUER_ID` | Upload only | App Store Connect team API issuer UUID |
+| Secret | `ASC_API_PRIVATE_KEY_BASE64` | Upload only | Base64-encoded `AuthKey_<KEY_ID>.p8` for that team key |
+| Variable | `IOS_BUNDLE_ID` | Optional | Defaults to `dev.aer.aerRdp`. The App ID, profile, and App Store Connect app record must match it. |
+| Variable | `IOS_BUILD_BASE` | Optional | Nonnegative build-number offset, default `100`. Increase it if you need to start above existing builds in App Store Connect. |
+
+Run **Actions → Release iOS App Store IPA → Run workflow**. The workflow uses the highest `ios-vX.Y.Z` version tag, or the version in `pubspec.yaml` for the first release. Choose `bump` (`patch` by default, `minor`, `major`, or `none`) or enter `version_override` to use an explicit `X.Y.Z`. Each build uses `(IOS_BUILD_BASE + run_number).run_attempt` for `CFBundleVersion`. To retry after a newer run has uploaded the same marketing version, start a fresh dispatch so the build number stays higher.
+
+Download the verified `.ipa` and dSYM ZIP from the workflow artifact. `push_tag` defaults to `true` and pushes a new version tag on the selected commit after the job succeeds. Builds for an existing version reuse its tag. Set `upload_to_asc` to `true` to validate and upload to an existing App Store Connect app record for TestFlight or later submission. The workflow defaults to artifact export only, and the **Build iPadOS IPA** workflow continues to produce the unsigned sideloading IPA.
 
 ## Static Verification on Linux / Windows (WSL2 Builder & CI)
 

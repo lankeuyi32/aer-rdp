@@ -20,7 +20,7 @@ void main() {
       await enterSessionHandlingPrompts(tester, profileName: 'Daily Work PC');
 
       await tester.tap(find.byKey(AerKeys.sessionCanvas));
-      await openCommandBarAndTap(tester, AerKeys.commandBarKeyboard);
+      await toggleSoftKeyboard(tester);
       tester.testTextInput.enterText('Hello 工作');
       await tester.pumpAndSettle();
       await openCommandBarAndTap(tester, AerKeys.commandBarDisconnect);
@@ -101,7 +101,7 @@ void main() {
       await tester.pumpAndSettle();
 
       await openCommandBarAndTap(tester, AerKeys.commandBarMute);
-      await openCommandBarAndTap(tester, AerKeys.commandBarKeyboard);
+      await toggleSoftKeyboard(tester);
       expect(find.byKey(AerKeys.specialKeyBar), findsOneWidget);
       await openCommandBarAndTap(tester, AerKeys.commandBarDisconnect);
       expectNoOverflowErrors(tester);

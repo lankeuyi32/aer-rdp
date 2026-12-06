@@ -59,6 +59,7 @@ class _ProfileFormDialogState extends State<ProfileFormDialog> {
   late AudioMode _audioMode;
   late InputMode _inputMode;
   late DisplayMode _displayMode;
+  late bool _stretchToFill;
   late OrientationLock _orientationLock;
   late int _selectedFpsChip;
   late BandwidthMode _bandwidthMode;
@@ -103,6 +104,7 @@ class _ProfileFormDialogState extends State<ProfileFormDialog> {
     _audioMode = existing?.audioConfig.mode ?? AudioMode.local;
     _inputMode = existing?.inputConfig.defaultMode ?? InputMode.directTouch;
     _displayMode = existing?.displayConfig.mode ?? DisplayMode.matchDevice;
+    _stretchToFill = existing?.displayConfig.stretchToFill ?? true;
     _orientationLock =
         existing?.displayConfig.orientationLock ?? OrientationLock.auto;
     _bandwidthMode =
@@ -308,6 +310,7 @@ class _ProfileFormDialogState extends State<ProfileFormDialog> {
         targetFps: targetFps,
         bandwidthMode: _bandwidthMode,
         maxBandwidthMbps: maxBandwidthMbps,
+        stretchToFill: _stretchToFill,
       ),
       audioConfig: AudioConfig(mode: _audioMode),
       inputConfig: InputConfig(
@@ -880,6 +883,18 @@ class _ProfileFormDialogState extends State<ProfileFormDialog> {
                         ],
                       ),
                   ],
+                  const SizedBox(height: 10),
+                  Material(
+                    type: MaterialType.transparency,
+                    child: SwitchListTile(
+                      key: AerKeys.profileFormStretchToFill,
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('默认铺满全屏（无黑框）'),
+                      subtitle: const Text('开启后连接默认拉伸铺满屏幕；关闭则按远端比例适应显示'),
+                      value: _stretchToFill,
+                      onChanged: (v) => setState(() => _stretchToFill = v),
+                    ),
+                  ),
                   const SizedBox(height: 10),
                   _buildAlignedOptionGrid<int>(
                     fieldKey: AerKeys.profileFormFps,
