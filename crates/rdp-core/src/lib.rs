@@ -2,6 +2,7 @@ use sha2::{Digest, Sha256};
 
 pub mod audio;
 pub mod connector;
+mod frame_present;
 pub mod framebuffer;
 pub mod input;
 pub mod rdpsnd;
@@ -10,6 +11,10 @@ pub mod tls;
 pub mod types;
 
 pub use audio::{AudioJitterBuffer, AudioStreamFormat};
+pub use frame_present::{
+    FramePresentSink, get_global_frame_present_sink, latest_published_frame,
+    set_global_frame_present_sink,
+};
 pub use framebuffer::{DirtyRect, Framebuffer};
 pub use session::{SessionHandle, connect};
 pub use types::{

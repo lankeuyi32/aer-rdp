@@ -79,6 +79,58 @@ void main() {
   });
 
   group('SessionCanvas gestures', () {
+    testWidgets('Texture keeps touch input active and bypasses frame pulls',
+        (WidgetTester tester) async {
+      final controller = _FramePullRecordingController();
+      final viewport = ViewportController();
+      final revision = ValueNotifier<int>(0);
+      addTearDown(controller.dispose);
+      addTearDown(viewport.dispose);
+      addTearDown(revision.dispose);
+
+      Widget canvas(int? textureId) => MaterialApp(
+            home: Scaffold(
+              body: SessionCanvas(
+                controller: controller,
+                viewportController: viewport,
+                inputMode: InputMode.pointer,
+                swapButtons: false,
+                textureId: textureId,
+                frameRevisionListenable: revision,
+              ),
+            ),
+          );
+
+      await tester.pumpWidget(canvas(42));
+      await tester.pumpAndSettle();
+      final textureFinder = find.byType(Texture);
+      expect(tester.widget<Texture>(textureFinder).textureId, 42);
+      final canvasFinder = find.byKey(AerKeys.sessionCanvas);
+      viewport.setZoom(1.5);
+      await tester.pump();
+      expect(
+        tester.getRect(textureFinder),
+        viewport.computeDisplayRect().shift(tester.getTopLeft(canvasFinder)),
+      );
+
+      revision.value++;
+      await tester.tapAt(tester.getCenter(textureFinder));
+      await tester.pumpAndSettle();
+      expect(controller.framePulls, isEmpty);
+      final clicks = controller.recordedInputs.where(
+        (event) =>
+            event.kind == 'pointer' &&
+            event.buttonMask == RdpPointerButtons.left,
+      );
+      expect(clicks.map((event) => event.down), [true, false]);
+
+      await tester.pumpWidget(canvas(null));
+      await tester.pumpAndSettle();
+      expect(textureFinder, findsNothing);
+      expect(controller.framePulls, [true]);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     testWidgets('PointerCancelEvent mid-drag releases held pointer button',
         (WidgetTester tester) async {
       const profile = ConnectionProfile(
@@ -930,4 +982,27 @@ void main() {
       await orphan.removePointer();
     });
   });
+}
+
+class _FramePullRecordingController extends DemoRdpSessionController {
+  _FramePullRecordingController()
+      : super(
+          request: const ConnectRequest(
+            profile: ConnectionProfile(
+              id: 'texture',
+              name: 'Texture test',
+              host: '127.0.0.1',
+              authMode: AuthMode.saved,
+            ),
+          ),
+          serverFingerprint: DemoRdpSessionClient.defaultDemoFingerprint,
+        );
+
+  final List<bool> framePulls = [];
+
+  @override
+  Future<FramePatch?> takeFramePatch({bool forceFull = false}) async {
+    framePulls.add(forceFull);
+    return null;
+  }
 }
