@@ -16,6 +16,7 @@ use tracing::{debug, trace, warn};
 
 use crate::audio::AudioJitterBuffer;
 use crate::connector::{ConnectedSession, connect_and_activate, run_deactivation_reactivation};
+use crate::frame_present::{ActiveFramebuffer, get_global_frame_present_sink};
 use crate::framebuffer::{DirtyRect, DirtyRegions, Framebuffer, PublishedFramebuffer};
 use crate::input::InputController;
 use crate::rdpsnd::{ActiveAudioRoute, AerRdpsndProcessor};
@@ -258,12 +259,14 @@ struct StagedFrame {
     dirty: DirtyRegions,
     deadline: Option<tokio::time::Instant>,
     announce_resize: bool,
+    has_presented_directly: bool,
+    last_frame_presented_directly: bool,
 }
 
 fn flush_staged_frame(
     staged: &mut StagedFrame,
     decode_fb: &Framebuffer,
-    published_fb: &RwLock<PublishedFramebuffer>,
+    published_fb: &ActiveFramebuffer,
     event_tx: &mpsc::UnboundedSender<SessionEvent>,
     session_start: Instant,
     frame_sync: bool,
@@ -283,8 +286,11 @@ fn flush_staged_frame(
         });
     };
     if staged.dirty.is_empty() {
-        // Keep the sync notification for timing consumers. No pixels were published.
-        if frame_sync && !staged.announce_resize {
+        // The fallback path uses sync-only notifications for timing.
+        if frame_sync
+            && !staged.announce_resize
+            && (!staged.last_frame_presented_directly || get_global_frame_present_sink().is_none())
+        {
             emit(
                 DirtyRect {
                     x: 0,
@@ -298,21 +304,34 @@ fn flush_staged_frame(
         return;
     }
 
-    let full = published_fb
-        .write()
-        .expect("framebuffer lock")
-        .publish_from(decode_fb, staged.dirty.as_slice());
+    let (full, presented_directly) = published_fb.publish(decode_fb, staged.dirty.as_slice());
+    staged.last_frame_presented_directly = presented_directly;
     if std::mem::take(&mut staged.announce_resize) {
         let _ = event_tx.send(SessionEvent::SessionStateChanged(SessionState::Active {
             width: decode_fb.width(),
             height: decode_fb.height(),
         }));
     }
-    let rects = full
-        .as_ref()
-        .map_or(staged.dirty.as_slice(), std::slice::from_ref);
-    for (index, &rect) in rects.iter().enumerate() {
-        emit(rect, frame_sync && index + 1 == rects.len());
+    if presented_directly {
+        if !staged.has_presented_directly || full.is_some() {
+            emit(
+                DirtyRect {
+                    x: 0,
+                    y: 0,
+                    w: decode_fb.width(),
+                    h: decode_fb.height(),
+                },
+                frame_sync,
+            );
+        }
+        staged.has_presented_directly = true;
+    } else {
+        let rects = full
+            .as_ref()
+            .map_or(staged.dirty.as_slice(), std::slice::from_ref);
+        for (index, &rect) in rects.iter().enumerate() {
+            emit(rect, frame_sync && index + 1 == rects.len());
+        }
     }
     staged.dirty.clear();
 }
@@ -375,6 +394,7 @@ async fn run_session_task(
     let mut cur_width = connection_result.desktop_size.width;
     let mut cur_height = connection_result.desktop_size.height;
     let mut decode_fb = Framebuffer::new(cur_width, cur_height);
+    let framebuffer = ActiveFramebuffer(framebuffer);
 
     let mut input_ctrl = InputController::new(cur_width, cur_height);
     let mut cursor = CursorTracker {
@@ -624,7 +644,7 @@ async fn run_session_task(
                                 prescan_sync || saw_fastpath_frame_ack,
                             );
                         } else if !staged.dirty.is_empty() && staged.deadline.is_none() {
-                            let hold_ms = if has_frame_markers { 80 } else { 4 };
+                            let hold_ms = if has_frame_markers { 8 } else { 4 };
                             staged.deadline =
                                 Some(tokio::time::Instant::now() + Duration::from_millis(hold_ms));
                         }
@@ -919,7 +939,7 @@ mod tests {
     fn empty_frame_sync_does_not_publish_pixels() {
         let mut staged = StagedFrame::default();
         let decode = Framebuffer::new(16, 16);
-        let published = RwLock::new(PublishedFramebuffer::new(16, 16));
+        let published = ActiveFramebuffer(Arc::new(RwLock::new(PublishedFramebuffer::new(16, 16))));
         let (events, mut rx) = mpsc::unbounded_channel();
 
         flush_staged_frame(
@@ -940,7 +960,92 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(published.write().unwrap().take_dirty(true), None);
+        assert_eq!(published.0.write().unwrap().take_dirty(true), None);
+    }
+
+    #[test]
+    fn direct_presentation_reports_first_frame_resize_and_fallback() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::{FramePresentSink, latest_published_frame, set_global_frame_present_sink};
+
+        struct TestSink {
+            framebuffer: Arc<RwLock<PublishedFramebuffer>>,
+            succeeds: AtomicBool,
+        }
+
+        impl FramePresentSink for TestSink {
+            fn present_rgba(&self, width: u16, height: u16, rgba: &[u8]) -> bool {
+                let published = self
+                    .framebuffer
+                    .try_write()
+                    .expect("publication lock released");
+                assert_eq!((published.width(), published.height()), (width, height));
+                assert_eq!(published.data(), rgba);
+                self.succeeds.load(Ordering::Relaxed)
+            }
+        }
+
+        struct ResetSink;
+        impl Drop for ResetSink {
+            fn drop(&mut self) {
+                set_global_frame_present_sink(None);
+            }
+        }
+
+        let published = ActiveFramebuffer(Arc::new(RwLock::new(PublishedFramebuffer::new(16, 16))));
+        let sink = Arc::new(TestSink {
+            framebuffer: Arc::clone(&published.0),
+            succeeds: AtomicBool::new(true),
+        });
+        let _reset_sink = ResetSink;
+        set_global_frame_present_sink(Some(sink.clone()));
+
+        let mut staged = StagedFrame::default();
+        let mut decoded = Framebuffer::new(16, 16);
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let start = Instant::now();
+        let mut publish = |decoded: &Framebuffer| {
+            staged.dirty.add(DirtyRect {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 1,
+            });
+            flush_staged_frame(&mut staged, decoded, &published, &events, start, false);
+            rx.try_recv()
+        };
+
+        assert!(matches!(
+            publish(&decoded),
+            Ok(SessionEvent::FrameUpdated { width: 16, .. })
+        ));
+        assert!(matches!(
+            publish(&decoded),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        decoded.resize(32, 24);
+        assert!(matches!(
+            publish(&decoded),
+            Ok(SessionEvent::FrameUpdated {
+                width: 32,
+                height: 24,
+                ..
+            })
+        ));
+        assert_eq!(
+            latest_published_frame(),
+            Some((32, 24, decoded.data().to_vec()))
+        );
+
+        sink.succeeds.store(false, Ordering::Relaxed);
+        assert!(matches!(
+            publish(&decoded),
+            Ok(SessionEvent::FrameUpdated { dirty_w: 1, .. })
+        ));
+        drop(published);
+        assert!(latest_published_frame().is_none());
     }
 
     #[test]

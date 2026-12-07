@@ -64,6 +64,7 @@ class SessionCanvas extends StatefulWidget {
     required this.viewportController,
     required this.inputMode,
     required this.swapButtons,
+    this.textureId,
     this.cursorState,
     this.frameRevision = 0,
     this.frameRevisionListenable,
@@ -78,6 +79,7 @@ class SessionCanvas extends StatefulWidget {
   final ViewportController viewportController;
   final InputMode inputMode;
   final bool swapButtons;
+  final int? textureId;
   final CursorState? cursorState;
   final int frameRevision;
   final ValueListenable<int>? frameRevisionListenable;
@@ -166,14 +168,25 @@ class _SessionCanvasState extends State<SessionCanvas> {
       oldWidget.frameRevisionListenable?.removeListener(_scheduleFramePull);
       widget.frameRevisionListenable?.addListener(_scheduleFramePull);
     }
-    if (oldWidget.controller != widget.controller) {
+    if (oldWidget.controller != widget.controller ||
+        (oldWidget.textureId == null) != (widget.textureId == null)) {
       _frameSourceGeneration++;
       _frameRetryTimer?.cancel();
       _frameRetryTimer = null;
       _lastPullVsyncTs = null;
       _loggedFrameError = false;
       _frameSurface.clear();
-      _scheduleFramePull(forceFull: true);
+      if (widget.textureId != null) {
+        final callback = _vsyncCallbackId;
+        if (callback != null) {
+          SchedulerBinding.instance.cancelFrameCallbackWithId(callback);
+          _vsyncCallbackId = null;
+        }
+        _pendingPull = false;
+        _pendingForceFull = false;
+      } else {
+        _scheduleFramePull(forceFull: true);
+      }
     } else if (revisionListenableChanged ||
         oldWidget.frameRevision != widget.frameRevision) {
       _scheduleFramePull();
@@ -267,11 +280,13 @@ class _SessionCanvasState extends State<SessionCanvas> {
 
   void _onViewportChanged() {
     if (mounted) {
+      if (widget.textureId != null) _ensureCursorCenteredIfNeeded();
       setState(() {});
     }
   }
 
   void _scheduleFramePull({bool forceFull = false}) {
+    if (widget.textureId != null) return;
     _pendingPull = true;
     _pendingForceFull |= forceFull;
     _armVsync();
@@ -279,6 +294,7 @@ class _SessionCanvasState extends State<SessionCanvas> {
 
   void _armVsync() {
     if (!mounted ||
+        widget.textureId != null ||
         !_pendingPull ||
         _inFlightPull ||
         _vsyncCallbackId != null ||
@@ -292,7 +308,7 @@ class _SessionCanvasState extends State<SessionCanvas> {
 
   void _onVsyncTick(Duration timeStamp) {
     _vsyncCallbackId = null;
-    if (!mounted) return;
+    if (!mounted || widget.textureId != null) return;
     final Duration? prevTs = _lastPullVsyncTs;
     final int fps = widget.targetFps.clamp(15, 120);
     final int minIntervalUs = (1000000 / fps).round();
@@ -315,7 +331,10 @@ class _SessionCanvasState extends State<SessionCanvas> {
     _inFlightPull = true;
     final int generation = _frameSourceGeneration;
     final controller = widget.controller;
-    bool isCurrent() => mounted && generation == _frameSourceGeneration;
+    bool isCurrent() =>
+        mounted &&
+        widget.textureId == null &&
+        generation == _frameSourceGeneration;
 
     try {
       final previous = _frameSurface.frame;
@@ -1120,17 +1139,36 @@ class _SessionCanvasState extends State<SessionCanvas> {
               child: ValueListenableBuilder<int>(
                 valueListenable: _cursorPaintTick,
                 builder: (context, tick, _) {
+                  final textureId = widget.textureId;
+                  final painter = _SessionPainter(
+                    frameSurface: textureId == null ? _frameSurface : null,
+                    displayRect: displayRect,
+                    showVirtualCursor: widget.inputMode == InputMode.pointer,
+                    virtualCursorX: _virtualCursorX,
+                    virtualCursorY: _virtualCursorY,
+                    cursorDragging: _pressedTouchButtonMask != 0,
+                    remoteWidth: widget.viewportController.remoteWidth,
+                    remoteHeight: widget.viewportController.remoteHeight,
+                    paintTick: tick,
+                  );
+                  if (textureId == null) return CustomPaint(painter: painter);
+
                   return CustomPaint(
-                    painter: _SessionPainter(
-                      frameSurface: _frameSurface,
-                      displayRect: displayRect,
-                      showVirtualCursor: widget.inputMode == InputMode.pointer,
-                      virtualCursorX: _virtualCursorX,
-                      virtualCursorY: _virtualCursorY,
-                      cursorDragging: _pressedTouchButtonMask != 0,
-                      remoteWidth: widget.viewportController.remoteWidth,
-                      remoteHeight: widget.viewportController.remoteHeight,
-                      paintTick: tick,
+                    foregroundPainter: painter,
+                    child: ColoredBox(
+                      color: const Color(0xFF000000),
+                      child: Stack(
+                        children: [
+                          if (!displayRect.isEmpty)
+                            Positioned.fromRect(
+                              rect: displayRect,
+                              child: Texture(
+                                textureId: textureId,
+                                filterQuality: ui.FilterQuality.low,
+                              ),
+                            ),
+                        ],
+                      ),
                     ),
                   );
                 },
@@ -1304,7 +1342,7 @@ class _SessionPainter extends CustomPainter {
     required this.paintTick,
   }) : super(repaint: frameSurface);
 
-  final _FrameSurface frameSurface;
+  final _FrameSurface? frameSurface;
   final Rect displayRect;
   final bool showVirtualCursor;
   final double virtualCursorX;
@@ -1316,13 +1354,15 @@ class _SessionPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    canvas.drawRect(
-      Offset.zero & size,
-      Paint()..color = const Color(0xFF000000),
-    );
-
-    if (!displayRect.isEmpty) {
-      frameSurface.frame?.paint(canvas, displayRect);
+    final surface = frameSurface;
+    if (surface != null) {
+      canvas.drawRect(
+        Offset.zero & size,
+        Paint()..color = const Color(0xFF000000),
+      );
+      if (!displayRect.isEmpty) {
+        surface.frame?.paint(canvas, displayRect);
+      }
     }
 
     // Draw compact, crisp Windows-style mouse pointer arrow in Pointer/Trackpad mode.

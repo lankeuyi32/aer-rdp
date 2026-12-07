@@ -5,6 +5,7 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.Display
+import android.view.Surface
 import android.view.WindowManager
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -13,6 +14,7 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.StandardMethodCodec
+import io.flutter.view.TextureRegistry
 import kotlin.math.abs
 
 class MainActivity : FlutterActivity() {
@@ -22,6 +24,9 @@ class MainActivity : FlutterActivity() {
     private var audioSink: AudioTrackSink? = null
     private var immersiveModeEnabled = false
     private var sessionKeepAliveChannel: MethodChannel? = null
+    private var videoTextureChannel: MethodChannel? = null
+    private var videoProducer: TextureRegistry.SurfaceProducer? = null
+    private val videoLibraryLoaded by lazy { loadVideoLibrary() }
     private val disconnectListener: () -> Unit = {
         sessionKeepAliveChannel?.invokeMethod("disconnectRequested", null)
     }
@@ -132,15 +137,126 @@ class MainActivity : FlutterActivity() {
             }
         }
         RdpSessionService.onDisconnectRequested = disconnectListener
+
+        videoTextureChannel = MethodChannel(messenger, "dev.aer.rdp/video_texture").apply {
+            setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "createTexture" -> {
+                        disposeVideoTexture()
+                        val width = call.argument<Int>("width") ?: 0
+                        val height = call.argument<Int>("height") ?: 0
+                        result.success(createVideoTexture(flutterEngine, width, height))
+                    }
+                    "resizeTexture" -> {
+                        val textureId = call.argument<Number>("textureId")?.toLong()
+                        val width = call.argument<Int>("width") ?: 0
+                        val height = call.argument<Int>("height") ?: 0
+                        val producer = videoProducer
+                        val resized = if (
+                            producer != null && producer.id() == textureId && width > 0 && height > 0
+                        ) {
+                            try {
+                                producer.setSize(width, height)
+                                attachVideoSurface(producer)
+                            } catch (error: RuntimeException) {
+                                Log.w("AerRdp", "Could not resize RDP video texture", error)
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                        result.success(resized)
+                    }
+                    "disposeTexture" -> {
+                        val textureId = call.argument<Number>("textureId")?.toLong()
+                        if (textureId != null && videoProducer?.id() == textureId) {
+                            disposeVideoTexture()
+                        }
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        }
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        videoTextureChannel?.setMethodCallHandler(null)
+        videoTextureChannel = null
+        disposeVideoTexture()
         sessionKeepAliveChannel?.setMethodCallHandler(null)
         sessionKeepAliveChannel = null
         if (RdpSessionService.onDisconnectRequested === disconnectListener) {
             RdpSessionService.onDisconnectRequested = null
         }
         super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    private external fun nativeAttachSurface(surface: Surface, width: Int, height: Int): Boolean
+    private external fun nativeDetachSurface()
+
+    private fun loadVideoLibrary(): Boolean {
+        return try {
+            System.loadLibrary("rdp_ffi")
+            true
+        } catch (error: UnsatisfiedLinkError) {
+            Log.w("AerRdp", "RDP video library unavailable", error)
+            false
+        }
+    }
+
+    private fun createVideoTexture(flutterEngine: FlutterEngine, width: Int, height: Int): Long? {
+        if (width <= 0 || height <= 0 || !videoLibraryLoaded) return null
+        var attached = false
+        try {
+            val producer = flutterEngine.renderer.createSurfaceProducer()
+            videoProducer = producer
+            producer.setSize(width, height)
+            producer.setCallback(object : TextureRegistry.SurfaceProducer.Callback {
+                override fun onSurfaceAvailable() {
+                    if (videoProducer === producer) attachVideoSurface(producer)
+                }
+
+                override fun onSurfaceCleanup() {
+                    if (videoProducer === producer) detachVideoSurface()
+                }
+            })
+            attached = attachVideoSurface(producer)
+            return if (attached) producer.id() else null
+        } catch (error: RuntimeException) {
+            Log.w("AerRdp", "Could not create RDP video texture", error)
+            return null
+        } finally {
+            if (!attached) disposeVideoTexture()
+        }
+    }
+
+    private fun attachVideoSurface(producer: TextureRegistry.SurfaceProducer): Boolean {
+        return try {
+            nativeAttachSurface(producer.surface, producer.width, producer.height)
+        } catch (error: UnsatisfiedLinkError) {
+            Log.w("AerRdp", "RDP video surface attachment unavailable", error)
+            false
+        } catch (error: RuntimeException) {
+            Log.w("AerRdp", "Could not attach RDP video surface", error)
+            false
+        }
+    }
+
+    private fun detachVideoSurface() {
+        try {
+            nativeDetachSurface()
+        } catch (error: UnsatisfiedLinkError) {
+            Log.w("AerRdp", "RDP video surface detachment unavailable", error)
+        }
+    }
+
+    private fun disposeVideoTexture() {
+        val producer = videoProducer ?: return
+        videoProducer = null
+        detachVideoSurface()
+        producer.setCallback(null)
+        producer.release()
     }
 
     private fun applyImmersiveMode() {
@@ -216,6 +332,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        disposeVideoTexture()
         audioSink?.close()
         audioSink = null
         super.onDestroy()

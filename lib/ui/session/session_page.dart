@@ -8,9 +8,11 @@ import '../../models/connection_profile.dart';
 import '../../models/session_models.dart';
 import '../../models/shortcut_config.dart';
 import '../../services/android_session_service.dart';
+import '../../services/android_video_texture_service.dart';
 import '../../services/audio_sink_controller.dart';
 import '../../services/cert_trust_store.dart';
 import '../../services/rdp_session_client.dart';
+import '../../services/rust_rdp_session_client.dart';
 import '../../services/scancode_mapper.dart';
 import '../aer_keys.dart';
 import 'auth_prompt_dialog.dart';
@@ -70,6 +72,13 @@ class _SessionPageState extends State<SessionPage>
   late SessionState _sessionState;
   CursorState? _cursorState;
   final ValueNotifier<int> _frameRevision = ValueNotifier<int>(0);
+  int? _videoTextureId;
+  int _videoTextureWidth = 0;
+  int _videoTextureHeight = 0;
+  (int, int)? _requestedVideoTextureSize;
+  bool _creatingVideoTexture = false;
+  bool _videoTextureFailed = false;
+  int _videoTextureGeneration = 0;
   int _touchResetEpoch = 0;
 
   late InputMode _inputMode;
@@ -118,6 +127,11 @@ class _SessionPageState extends State<SessionPage>
     _inputMode = widget.profile.inputConfig.defaultMode;
     _eventSub = widget.controller.events.listen(_onSessionEvent);
     widget.onAttached?.call();
+    final initialWidth = widget.initialWidth;
+    final initialHeight = widget.initialHeight;
+    if (initialWidth != null && initialHeight != null) {
+      _requestVideoTexture(initialWidth, initialHeight);
+    }
     unawaited(_startKeepAliveIfVisible());
     if (widget.profile.audioConfig.mode != AudioMode.local) {
       unawaited(
@@ -286,6 +300,7 @@ class _SessionPageState extends State<SessionPage>
     if (!_endedCalled) _leaveSessionPresentation();
     unawaited(_stopKeepAlive());
     _eventSub?.cancel();
+    _disposeVideoTexture();
     _frameRevision.dispose();
     _closeTextInput();
     unawaited(_releaseAllKeysAndModifiers());
@@ -350,6 +365,7 @@ class _SessionPageState extends State<SessionPage>
   void _finishSession({String reason = '', bool clean = true}) {
     if (_endedCalled) return;
     _endedCalled = true;
+    if (mounted && _videoTextureId != null) setState(_disposeVideoTexture);
     _leaveSessionPresentation();
     _closeTextInput();
     unawaited(_releaseAllKeysAndModifiers());
@@ -383,6 +399,7 @@ class _SessionPageState extends State<SessionPage>
             }
           case SessionPhase.active:
             _viewportController.setRemoteSize(state.width, state.height);
+            _requestVideoTexture(state.width, state.height);
             _frameRevision.value++;
             unawaited(_startKeepAliveIfVisible());
           case SessionPhase.disconnected:
@@ -392,9 +409,15 @@ class _SessionPageState extends State<SessionPage>
             );
           case SessionPhase.connecting:
           case SessionPhase.reactivating:
-            break;
+            _disposeVideoTexture();
         }
-      case FrameUpdatedEvent(:final dirtyW, :final dirtyH):
+      case FrameUpdatedEvent(
+          :final dirtyW,
+          :final dirtyH,
+          :final width,
+          :final height,
+        ):
+        _requestVideoTexture(width, height);
         if (dirtyW > 0 && dirtyH > 0) _frameRevision.value++;
       case CursorUpdatedEvent(:final cursor):
         setState(() {
@@ -422,6 +445,91 @@ class _SessionPageState extends State<SessionPage>
         }
       case AudioVolumeChangedEvent():
         break;
+    }
+  }
+
+  bool get _canUseVideoTexture =>
+      mounted &&
+      !_endedCalled &&
+      !_disconnecting &&
+      !_videoTextureFailed &&
+      _sessionState.phase == SessionPhase.active &&
+      widget.controller is RustRdpSessionController &&
+      AndroidVideoTextureService.isSupported;
+
+  void _requestVideoTexture(int width, int height) {
+    if (!_canUseVideoTexture || width <= 0 || height <= 0) return;
+    _requestedVideoTextureSize = (width, height);
+    if (!_creatingVideoTexture &&
+        (width != _videoTextureWidth || height != _videoTextureHeight)) {
+      unawaited(_updateVideoTexture());
+    }
+  }
+
+  Future<void> _updateVideoTexture() async {
+    _creatingVideoTexture = true;
+    try {
+      while (_canUseVideoTexture) {
+        final size = _requestedVideoTextureSize;
+        if (size == null ||
+            size == (_videoTextureWidth, _videoTextureHeight)) {
+          break;
+        }
+        final (width, height) = size;
+        final generation = _videoTextureGeneration;
+        final textureId = _videoTextureId;
+        if (textureId == null) {
+          final created = await AndroidVideoTextureService.createTexture(
+            width: width,
+            height: height,
+          );
+          if (generation != _videoTextureGeneration || !_canUseVideoTexture) {
+            if (created != null) {
+              await AndroidVideoTextureService.disposeTexture(created);
+            }
+            continue;
+          }
+          if (created == null) {
+            _videoTextureFailed = true;
+            break;
+          }
+          setState(() => _videoTextureId = created);
+        } else {
+          final resized = await AndroidVideoTextureService.resizeTexture(
+            textureId: textureId,
+            width: width,
+            height: height,
+          );
+          if (generation != _videoTextureGeneration || !_canUseVideoTexture) {
+            continue;
+          }
+          if (!resized) {
+            setState(() {
+              _disposeVideoTexture();
+              _videoTextureFailed = true;
+            });
+            break;
+          }
+        }
+        _videoTextureWidth = width;
+        _videoTextureHeight = height;
+        _viewportController.setRemoteSize(width, height);
+      }
+    } finally {
+      _creatingVideoTexture = false;
+    }
+  }
+
+  void _disposeVideoTexture() {
+    _videoTextureGeneration++;
+    final textureId = _videoTextureId;
+    _videoTextureId = null;
+    _videoTextureWidth = 0;
+    _videoTextureHeight = 0;
+    _videoTextureFailed = false;
+    _requestedVideoTextureSize = null;
+    if (textureId != null) {
+      unawaited(AndroidVideoTextureService.disposeTexture(textureId));
     }
   }
 
@@ -475,6 +583,7 @@ class _SessionPageState extends State<SessionPage>
   Future<void> _disconnect() async {
     if (_endedCalled || _disconnecting) return;
     _disconnecting = true;
+    if (_videoTextureId != null) setState(_disposeVideoTexture);
     widget.onDisconnectRequested?.call();
     unawaited(_stopKeepAlive());
     _closeTextInput();
@@ -876,6 +985,7 @@ class _SessionPageState extends State<SessionPage>
                       inputMode: _inputMode,
                       swapButtons: widget.profile.inputConfig.swapButtons,
                       cursorState: _cursorState,
+                      textureId: _videoTextureId,
                       frameRevisionListenable: _frameRevision,
                       touchResetEpoch: _touchResetEpoch,
                       bottomObstruction: canvasImeObstruction,
