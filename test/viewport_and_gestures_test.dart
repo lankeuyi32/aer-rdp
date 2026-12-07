@@ -177,6 +177,7 @@ void main() {
       WidgetTester tester, {
       InputMode inputMode = InputMode.directTouch,
       bool swapButtons = false,
+      ValueNotifier<int>? touchResetEpoch,
     }) async {
       const profile = ConnectionProfile(
         id: 'p-canvas',
@@ -198,15 +199,23 @@ void main() {
       final vp = ViewportController();
       addTearDown(vp.dispose);
 
+      Widget canvas(int epoch) => SessionCanvas(
+            controller: controller,
+            viewportController: vp,
+            inputMode: inputMode,
+            swapButtons: swapButtons,
+            touchResetEpoch: epoch,
+          );
+
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
-            body: SessionCanvas(
-              controller: controller,
-              viewportController: vp,
-              inputMode: inputMode,
-              swapButtons: swapButtons,
-            ),
+            body: touchResetEpoch == null
+                ? canvas(0)
+                : ValueListenableBuilder<int>(
+                    valueListenable: touchResetEpoch,
+                    builder: (context, epoch, child) => canvas(epoch),
+                  ),
           ),
         ),
       );
@@ -408,6 +417,343 @@ void main() {
           .where((e) => e.kind == 'pointer' && e.wheelDeltaV != 0)
           .toList();
       expect(driftScrolls, isNotEmpty);
+    });
+
+    Future<TestGesture> leaveTwoFingerSurvivor(
+      WidgetTester tester, {
+      required bool pinch,
+    }) async {
+      final center = tester.getCenter(find.byKey(AerKeys.sessionCanvas));
+      final survivor = await tester.startGesture(center - const Offset(30, 0));
+      final lifted = await tester.startGesture(center + const Offset(30, 0));
+      await survivor.moveBy(pinch ? const Offset(-35, 0) : const Offset(0, -30));
+      await lifted.moveBy(pinch ? const Offset(35, 0) : const Offset(0, -30));
+      await lifted.up();
+      await tester.pump();
+      return survivor;
+    }
+
+    void expectClicks(
+      DemoRdpSessionController controller, {
+      int mask = RdpPointerButtons.left,
+      List<Offset>? positions,
+      int count = 1,
+    }) {
+      final inputs = controller.recordedInputs;
+      expect(inputs, hasLength(count * 2));
+      for (var i = 0; i < inputs.length; i++) {
+        final input = inputs[i];
+        expect(input.kind, 'pointer');
+        expect(input.buttonMask, mask);
+        expect(input.down, i.isEven);
+        expect(input.wheelDeltaV, 0);
+        expect(input.wheelDeltaH, 0);
+        if (positions != null) {
+          final position = positions[i ~/ 2];
+          expect((input.x, input.y), (position.dx.round(), position.dy.round()));
+        }
+      }
+    }
+
+    group('retaps after a two-finger gesture', () {
+      for (final (mode, pinch, swapButtons) in [
+        (InputMode.directTouch, true, false),
+        (InputMode.pointer, true, false),
+        (InputMode.directTouch, true, true),
+        (InputMode.pointer, true, true),
+        (InputMode.directTouch, false, false),
+        (InputMode.pointer, false, false),
+      ]) {
+        final gesture = pinch ? 'pinch' : 'scroll';
+        testWidgets(
+            '$gesture followed by a retap in ${mode.name} (swapButtons=$swapButtons)',
+            (WidgetTester tester) async {
+          final (controller, vp) = await pumpCanvas(
+            tester,
+            inputMode: mode,
+            swapButtons: swapButtons,
+          );
+          final survivor = await leaveTwoFingerSurvivor(tester, pinch: pinch);
+          final zoom = vp.zoom;
+          final pan = vp.panOffset;
+          if (pinch) {
+            expect(zoom, greaterThan(1.5));
+          } else {
+            expect(zoom, 1);
+            expect(controller.recordedInputs.any((e) => e.wheelDeltaV != 0),
+                isTrue);
+          }
+          controller.recordedInputs.clear();
+
+          final canvas = find.byKey(AerKeys.sessionCanvas);
+          final down = tester.getCenter(canvas) + const Offset(52, 20);
+          const drift = Offset(4, 2);
+          final tap = await tester.startGesture(down);
+          await survivor.moveBy(const Offset(9, 0));
+          await tap.moveBy(drift);
+          expect(controller.recordedInputs, isEmpty);
+          expect(vp.zoom, zoom);
+          expect(vp.panOffset, pan);
+
+          await tap.up();
+          await survivor.up();
+          await tester.pump();
+
+          final target = mode == InputMode.pointer
+              ? Offset(vp.remoteWidth / 2, vp.remoteHeight / 2)
+              : vp.viewportToRemote(down + drift - tester.getTopLeft(canvas))!;
+          expectClicks(
+            controller,
+            mask: swapButtons ? RdpPointerButtons.right : RdpPointerButtons.left,
+            positions: [target],
+          );
+          expect(vp.zoom, zoom);
+          expect(vp.panOffset, pan);
+        });
+      }
+
+      testWidgets('consecutive retaps use the same passive survivor',
+          (WidgetTester tester) async {
+        final (controller, vp) = await pumpCanvas(tester);
+        final survivor = await leaveTwoFingerSurvivor(tester, pinch: true);
+        final canvas = find.byKey(AerKeys.sessionCanvas);
+        final center = tester.getCenter(canvas);
+        controller.recordedInputs.clear();
+
+        const offsets = [Offset(45, 12), Offset(70, -20), Offset(20, 24)];
+        for (final offset in offsets) {
+          final tap = await tester.startGesture(center + offset);
+          await tap.up();
+        }
+        await survivor.up();
+        await tester.pump();
+        expectClicks(
+          controller,
+          count: offsets.length,
+          positions: [
+            for (final offset in offsets)
+              vp.viewportToRemote(center + offset - tester.getTopLeft(canvas))!,
+          ],
+        );
+      });
+
+      testWidgets('survivor can lift before the candidate',
+          (WidgetTester tester) async {
+        final (controller, _) =
+            await pumpCanvas(tester, inputMode: InputMode.pointer);
+        final survivor = await leaveTwoFingerSurvivor(tester, pinch: true);
+        controller.recordedInputs.clear();
+        final center = tester.getCenter(find.byKey(AerKeys.sessionCanvas));
+        final tap = await tester.startGesture(center);
+        await survivor.up();
+        expect(controller.recordedInputs, isEmpty);
+        await tap.up();
+        expectClicks(controller);
+
+        controller.recordedInputs.clear();
+        await tester.tapAt(center);
+        expectClicks(controller);
+      });
+
+      for (final pinch in [true, false]) {
+        final gesture = pinch ? 'pinch' : 'scroll';
+        testWidgets('movement resumes $gesture from the retap baseline',
+            (WidgetTester tester) async {
+          final (controller, vp) = await pumpCanvas(tester);
+          final survivor = await leaveTwoFingerSurvivor(tester, pinch: pinch);
+          final center = tester.getCenter(find.byKey(AerKeys.sessionCanvas));
+          final zoom = vp.zoom;
+          controller.recordedInputs.clear();
+          final retap = await tester.startGesture(
+            center + (pinch ? const Offset(35, 0) : const Offset(30, -30)),
+          );
+          expect(controller.recordedInputs, isEmpty);
+          expect(vp.zoom, zoom);
+
+          if (pinch) {
+            // The two fingers start 100 px apart and this move adds 25 px.
+            await retap.moveBy(const Offset(25, 0));
+            expect(vp.zoom, closeTo(zoom * 1.25, 0.001));
+            expect(controller.recordedInputs, isEmpty);
+          } else {
+            await survivor.moveBy(const Offset(0, -30));
+            await retap.moveBy(const Offset(0, -30));
+            expect(vp.zoom, zoom);
+            expect(
+              controller.recordedInputs.map((e) => e.wheelDeltaV),
+              [33, 33],
+            );
+          }
+
+          await retap.up();
+          await survivor.up();
+          expect(controller.recordedInputs.every((e) => e.buttonMask == 0),
+              isTrue);
+        });
+      }
+
+      testWidgets('expired replacement has no click and can resume scrolling',
+          (WidgetTester tester) async {
+        final (controller, vp) = await pumpCanvas(tester);
+        final survivor = await leaveTwoFingerSurvivor(tester, pinch: false);
+        controller.recordedInputs.clear();
+        final center = tester.getCenter(find.byKey(AerKeys.sessionCanvas));
+        final point = center + const Offset(30, -30);
+
+        final held = await tester.createGesture();
+        await held.down(point, timeStamp: const Duration(milliseconds: 100));
+        await tester.pump(const Duration(milliseconds: 400));
+        await held.up(timeStamp: const Duration(milliseconds: 381));
+        expect(controller.recordedInputs, isEmpty);
+
+        final moved = await tester.createGesture();
+        await moved.down(point, timeStamp: const Duration(milliseconds: 400));
+        await moved.moveBy(const Offset(0, -2),
+            timeStamp: const Duration(milliseconds: 700));
+        expect(controller.recordedInputs, isEmpty);
+        await survivor.moveBy(const Offset(0, -30),
+            timeStamp: const Duration(milliseconds: 710));
+        await moved.moveBy(const Offset(0, -28),
+            timeStamp: const Duration(milliseconds: 720));
+        await moved.up(timeStamp: const Duration(milliseconds: 730));
+        await survivor.up(timeStamp: const Duration(milliseconds: 740));
+        expect(vp.zoom, 1);
+        expect(controller.recordedInputs, isNotEmpty);
+        expect(controller.recordedInputs.every((e) => e.wheelDeltaV != 0),
+            isTrue);
+      });
+
+      testWidgets('candidate excursion counts movement back and the up event',
+          (WidgetTester tester) async {
+        final (controller, _) =
+            await pumpCanvas(tester, inputMode: InputMode.pointer);
+        final survivor = await leaveTwoFingerSurvivor(tester, pinch: false);
+        controller.recordedInputs.clear();
+        final center = tester.getCenter(find.byKey(AerKeys.sessionCanvas));
+        final moved = await tester.startGesture(center);
+        await moved.moveBy(const Offset(0, 9));
+        await moved.moveBy(const Offset(0, -9));
+        await moved.up();
+        expect(controller.recordedInputs, isEmpty);
+
+        const pointer = 101;
+        await tester.startGesture(center, pointer: pointer);
+        await tester.sendEventToBinding(
+          PointerUpEvent(
+            pointer: pointer,
+            kind: PointerDeviceKind.touch,
+            position: center + const Offset(9, 0),
+          ),
+        );
+        await survivor.up();
+        expect(controller.recordedInputs, isEmpty);
+      });
+
+      testWidgets('a moved pair without zoom or wheel also leaves a survivor',
+          (WidgetTester tester) async {
+        final (controller, vp) = await pumpCanvas(tester);
+        final center = tester.getCenter(find.byKey(AerKeys.sessionCanvas));
+        final survivor = await tester.startGesture(center - const Offset(30, 0));
+        final second = await tester.startGesture(center + const Offset(30, 0));
+        controller.recordedInputs.clear();
+
+        await second.moveBy(const Offset(15, 0));
+        await second.up();
+        expect(vp.zoom, 1);
+        expect(controller.recordedInputs, isEmpty);
+
+        final tap = await tester.startGesture(center);
+        await tap.up();
+        await survivor.up();
+        expectClicks(controller);
+      });
+
+      testWidgets('direct touch requires desktop hits at down and up',
+          (WidgetTester tester) async {
+        final (controller, vp) = await pumpCanvas(tester);
+        final survivor = await leaveTwoFingerSurvivor(tester, pinch: false);
+        controller.recordedInputs.clear();
+        final canvas = find.byKey(AerKeys.sessionCanvas);
+        final edge = tester.getTopLeft(canvas) + vp.computeDisplayRect().topCenter;
+        const inset = Offset(0, 3);
+
+        final fromMargin = await tester.startGesture(edge - inset);
+        await fromMargin.moveTo(edge + inset);
+        await fromMargin.up();
+        final intoMargin = await tester.startGesture(edge + inset);
+        await intoMargin.moveTo(edge - inset);
+        await intoMargin.up();
+        await survivor.up();
+        expect(controller.recordedInputs, isEmpty);
+      });
+
+      for (final interruption in ['cancel', 'reset', 'third finger']) {
+        testWidgets('$interruption clears a pending retap without a click',
+            (WidgetTester tester) async {
+          final epoch = ValueNotifier<int>(0);
+          addTearDown(epoch.dispose);
+          final (controller, vp) = await pumpCanvas(
+            tester,
+            inputMode: InputMode.pointer,
+            touchResetEpoch: epoch,
+          );
+          final survivor = await leaveTwoFingerSurvivor(tester, pinch: true);
+          final zoom = vp.zoom;
+          controller.recordedInputs.clear();
+          final center = tester.getCenter(find.byKey(AerKeys.sessionCanvas));
+          final retap = await tester.startGesture(center);
+
+          switch (interruption) {
+            case 'cancel':
+              await survivor.cancel();
+            case 'reset':
+              epoch.value++;
+              await tester.pump();
+              await survivor.up();
+            case 'third finger':
+              final third =
+                  await tester.startGesture(center + const Offset(20, 20));
+              await third.up();
+              await survivor.up();
+          }
+          await retap.up();
+          expect(controller.recordedInputs, isEmpty);
+          expect(vp.zoom, zoom);
+
+          await tester.tapAt(center);
+          expectClicks(controller);
+        });
+      }
+
+      testWidgets('pruning a stale retap leaves the remaining touches passive',
+          (WidgetTester tester) async {
+        final (controller, vp) =
+            await pumpCanvas(tester, inputMode: InputMode.pointer);
+        final survivor = await leaveTwoFingerSurvivor(tester, pinch: true);
+        final center = tester.getCenter(find.byKey(AerKeys.sessionCanvas));
+        final zoom = vp.zoom;
+        controller.recordedInputs.clear();
+
+        final stale = await tester.createGesture();
+        await stale.down(center, timeStamp: const Duration(milliseconds: 100));
+        await survivor.moveBy(
+          const Offset(0, 1),
+          timeStamp: const Duration(milliseconds: 1400),
+        );
+        final fresh = await tester.createGesture();
+        await fresh.down(
+          center + const Offset(20, 20),
+          timeStamp: const Duration(milliseconds: 1650),
+        );
+        await stale.up(timeStamp: const Duration(milliseconds: 1660));
+        await fresh.up(timeStamp: const Duration(milliseconds: 1670));
+        await survivor.up(timeStamp: const Duration(milliseconds: 1680));
+        expect(controller.recordedInputs, isEmpty);
+        expect(vp.zoom, zoom);
+
+        await tester.tapAt(center);
+        expectClicks(controller);
+      });
     });
 
     testWidgets('Pointer-mode long-press touch-drag sends button-down move and release',

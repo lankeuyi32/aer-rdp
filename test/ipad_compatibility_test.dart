@@ -473,19 +473,38 @@ void main() {
       await tester.pump();
       expect(controller.recordedInputs, isEmpty);
 
-      // SpecialKeyBar is docked at the bottom row by default (Termius-style);
-      // toggle Shift sticky, then press modifier-only Cmd -> Shift stays active.
-      expect(find.byKey(AerKeys.specialKeyBar), findsOneWidget);
-      final Rect barRect = tester.getRect(find.byKey(AerKeys.specialKeyBar));
-      expect(barRect.bottom, closeTo(768.0, 0.5));
-      expect(barRect.left, closeTo(0.0, 0.5));
-      expect(barRect.right, closeTo(1024.0, 0.5));
+      final bar = find.byKey(AerKeys.specialKeyBar);
+      final canvas = find.byKey(AerKeys.sessionCanvas);
+      void expectDockedBar({required double bottom}) {
+        final barRect = tester.getRect(bar);
+        expect(barRect.bottom, closeTo(bottom, 0.5));
+        expect(barRect.left, closeTo(0.0, 0.5));
+        expect(barRect.right, closeTo(1024.0, 0.5));
+        expect(tester.widget<Material>(bar).borderRadius, BorderRadius.zero);
+        expect(
+          tester.element(bar).findAncestorWidgetOfExactType<Opacity>()?.opacity,
+          1.0,
+        );
+        final obstruction = tester
+            .widget<SessionCanvas>(find.byType(SessionCanvas))
+            .bottomObstruction;
+        expect(
+          tester.getRect(canvas).bottom - obstruction,
+          closeTo(barRect.top, 0.5),
+        );
+      }
 
+      tester.view.viewPadding = const FakeViewPadding(bottom: 20);
+      addTearDown(tester.view.resetViewPadding);
+      await tester.pumpAndSettle();
+      expectDockedBar(bottom: 768.0);
+
+      // Toggle sticky Shift, then press modifier-only Cmd.
       await tester.tap(find.text('Shift'));
       await tester.pump();
 
       // Reclaim canvas focus by tapping canvas (also tests pointer-down focus recovery).
-      await tester.tap(find.byKey(AerKeys.sessionCanvas));
+      await tester.tap(canvas);
       await tester.pump();
       expect(
         tester
@@ -531,6 +550,7 @@ void main() {
       expect(find.byKey(AerKeys.specialKeyBarExpandedPanel), findsNothing);
       await tester.tap(find.byKey(AerKeys.specialKeyBarExpandToggle));
       await tester.pumpAndSettle();
+      expectDockedBar(bottom: 768.0);
       expect(find.byKey(AerKeys.specialKeyBarExpandedPanel), findsOneWidget);
       expect(find.text('Win+D'), findsOneWidget);
       expect(find.text('F12'), findsOneWidget);
@@ -561,9 +581,13 @@ void main() {
       tester.view.viewInsets = const FakeViewPadding(bottom: 260);
       addTearDown(tester.view.resetViewInsets);
       await tester.pumpAndSettle();
-      final Rect liftedBarRect =
-          tester.getRect(find.byKey(AerKeys.specialKeyBar));
-      expect(liftedBarRect.bottom, closeTo(768.0 - 260.0, 0.5));
+      expectDockedBar(bottom: 768.0 - 260.0);
+      await tester.tap(find.byKey(AerKeys.specialKeyBarExpandToggle));
+      await tester.pumpAndSettle();
+      expect(find.byKey(AerKeys.specialKeyBarExpandedPanel), findsOneWidget);
+      expectDockedBar(bottom: 768.0 - 260.0);
+      await tester.tap(find.byKey(AerKeys.specialKeyBarExpandToggle));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(AerKeys.specialKeyBarKeyboardToggle));
       tester.view.resetViewInsets();
       await tester.pumpAndSettle();

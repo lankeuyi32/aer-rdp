@@ -20,6 +20,43 @@ enum _TwoFingerGestureKind {
   pinch,
 }
 
+enum _TouchPhase {
+  singleTouch,
+  twoFingerGesture,
+  awaitingSecondaryTap,
+  passiveSurvivor,
+  retap,
+  interrupted,
+}
+
+class _RetapCandidate {
+  _RetapCandidate({
+    required this.pointer,
+    required this.downTime,
+    required this.startPositions,
+    required this.startZoom,
+    required this.hasDesktopHit,
+  });
+
+  static const maxDuration = Duration(milliseconds: 280);
+  static const candidateSlop = 8.0;
+  static const survivorSlop = 10.0;
+
+  final int pointer;
+  final Duration downTime;
+  final Map<int, Offset> startPositions;
+  final double startZoom;
+  final bool hasDesktopHit;
+  bool withinSlop = true;
+
+  void trackPosition(PointerEvent event) {
+    final double slop = event.pointer == pointer ? candidateSlop : survivorSlop;
+    final Offset excursion =
+        event.localPosition - startPositions[event.pointer]!;
+    withinSlop &= excursion.distanceSquared <= slop * slop;
+  }
+}
+
 class SessionCanvas extends StatefulWidget {
   const SessionCanvas({
     super.key,
@@ -68,7 +105,7 @@ class _SessionCanvasState extends State<SessionCanvas> {
   bool _loggedFrameError = false;
 
   final Map<int, Offset> _activeTouches = <int, Offset>{};
-  final Map<int, DateTime> _touchUpdatedAt = <int, DateTime>{};
+  final Map<int, Duration> _touchUpdatedAt = <int, Duration>{};
   int _pressedTouchButtonMask = 0;
   int _pressedMouseButtonMask = 0;
   double _virtualCursorX = 640;
@@ -80,7 +117,10 @@ class _SessionCanvasState extends State<SessionCanvas> {
   Timer? _pointerLongPressTimer;
   DateTime? _lastPointerTapAt;
   Offset? _lastPointerTapPos;
-  bool _twoFingerGestureActive = false;
+  _TouchPhase _touchPhase = _TouchPhase.singleTouch;
+  int? _survivingTouch;
+  _RetapCandidate? _retapCandidate;
+  bool _twoFingerCanTap = false;
   bool _twoFingerMoved = false;
   _TwoFingerGestureKind _twoFingerKind = _TwoFingerGestureKind.undecided;
   final Map<int, Offset> _twoFingerStartPositions = <int, Offset>{};
@@ -159,27 +199,44 @@ class _SessionCanvasState extends State<SessionCanvas> {
   }
 
   void _resetAllActiveTouches() {
-    _pointerLongPressTimer?.cancel();
-    _pointerLongPressTimer = null;
     _activeTouches.clear();
     _touchUpdatedAt.clear();
-    _twoFingerGestureActive = false;
-    _twoFingerMoved = false;
-    _twoFingerKind = _TwoFingerGestureKind.undecided;
-    _twoFingerStartPositions.clear();
-    _twoFingerScrollRemainderV = 0.0;
-    _lastTwoFingerFocal = null;
-    _releaseTouchButton(Offset(_virtualCursorX, _virtualCursorY));
+    _interruptTouches();
     _bumpCursorPaint();
   }
 
-  void _pruneStaleTouches(int incomingPointer) {
+  void _clearTwoFingerGesture() {
+    _twoFingerCanTap = false;
+    _twoFingerMoved = false;
+    _twoFingerKind = _TwoFingerGestureKind.undecided;
+    _twoFingerStartPositions.clear();
+    _twoFingerFocalDown = Offset.zero;
+    _pinchBaseZoom = 1.0;
+    _pinchStartDistance = 0.0;
+    _twoFingerScrollRemainderV = 0.0;
+    _lastTwoFingerFocal = null;
+  }
+
+  void _interruptTouches() {
+    _pointerLongPressTimer?.cancel();
+    _pointerLongPressTimer = null;
+    _lastPointerTapAt = null;
+    _lastPointerTapPos = null;
+    _clearTwoFingerGesture();
+    _survivingTouch = null;
+    _retapCandidate = null;
+    _touchPhase = _activeTouches.isEmpty
+        ? _TouchPhase.singleTouch
+        : _TouchPhase.interrupted;
+    _releaseTouchButton(Offset(_virtualCursorX, _virtualCursorY));
+  }
+
+  void _pruneStaleTouches(PointerDownEvent event) {
     if (_activeTouches.isEmpty) return;
-    final DateTime now = DateTime.now();
     final List<int> staleIds = <int>[];
-    _touchUpdatedAt.forEach((int ptr, DateTime ts) {
-      if (ptr != incomingPointer &&
-          now.difference(ts) > const Duration(milliseconds: 1500)) {
+    _touchUpdatedAt.forEach((int ptr, Duration ts) {
+      if (ptr != event.pointer &&
+          event.timeStamp - ts > const Duration(milliseconds: 1500)) {
         staleIds.add(ptr);
       }
     });
@@ -188,15 +245,7 @@ class _SessionCanvasState extends State<SessionCanvas> {
         _activeTouches.remove(id);
         _touchUpdatedAt.remove(id);
       }
-      if (_activeTouches.isEmpty) {
-        _twoFingerGestureActive = false;
-        _twoFingerMoved = false;
-        _twoFingerKind = _TwoFingerGestureKind.undecided;
-        _twoFingerStartPositions.clear();
-        _twoFingerScrollRemainderV = 0.0;
-        _lastTwoFingerFocal = null;
-        _releaseTouchButton(Offset(_virtualCursorX, _virtualCursorY));
-      }
+      _interruptTouches();
     }
   }
 
@@ -390,20 +439,69 @@ class _SessionCanvasState extends State<SessionCanvas> {
     );
   }
 
+  void _clickTouchButton(Offset remote, int mask) {
+    final int x = remote.dx.round();
+    final int y = remote.dy.round();
+    unawaited(
+      widget.controller.sendPointerEvent(
+        x: x,
+        y: y,
+        buttonMask: mask,
+        down: true,
+      ),
+    );
+    unawaited(
+      widget.controller.sendPointerEvent(
+        x: x,
+        y: y,
+        buttonMask: mask,
+        down: false,
+      ),
+    );
+  }
+
+  void _startTwoFingerGesture(
+    Map<int, Offset> startPositions,
+    double zoom, {
+    required bool canTap,
+  }) {
+    _clearTwoFingerGesture();
+    _touchPhase = _TouchPhase.twoFingerGesture;
+    _twoFingerCanTap = canTap;
+    _twoFingerStartPositions.addAll(startPositions);
+    final pts = startPositions.values.toList(growable: false);
+    _pinchStartDistance = (pts[0] - pts[1]).distance.clamp(1.0, 10000.0);
+    _pinchBaseZoom = zoom;
+    _twoFingerFocalDown = (pts[0] + pts[1]) / 2.0;
+    _lastTwoFingerFocal = _twoFingerFocalDown;
+  }
+
   void _handlePointerDown(PointerDownEvent event) {
     widget.onPointerDownFocus?.call();
     if (event.kind == PointerDeviceKind.touch) {
-      _pruneStaleTouches(event.pointer);
-      final DateTime now = DateTime.now();
+      _pruneStaleTouches(event);
       _activeTouches[event.pointer] = event.localPosition;
-      _touchUpdatedAt[event.pointer] = now;
+      _touchUpdatedAt[event.pointer] = event.timeStamp;
+      if (_touchPhase == _TouchPhase.passiveSurvivor &&
+          event.pointer != _survivingTouch) {
+        final downHit = widget.viewportController.viewportToRemote(
+          event.localPosition,
+        );
+        _retapCandidate = _RetapCandidate(
+          pointer: event.pointer,
+          downTime: event.timeStamp,
+          startPositions: Map<int, Offset>.of(_activeTouches),
+          startZoom: widget.viewportController.zoom,
+          hasDesktopHit: downHit != null,
+        );
+        _touchPhase = _TouchPhase.retap;
+        return;
+      }
+      if (_touchPhase != _TouchPhase.singleTouch) {
+        _interruptTouches();
+        return;
+      }
       if (_activeTouches.length == 1) {
-        _twoFingerGestureActive = false;
-        _twoFingerMoved = false;
-        _twoFingerKind = _TwoFingerGestureKind.undecided;
-        _twoFingerStartPositions.clear();
-        _twoFingerScrollRemainderV = 0.0;
-        _lastTwoFingerFocal = null;
         _pointerModeMoved = false;
         _pointerDownViewportPos = event.localPosition;
         if (widget.inputMode == InputMode.directTouch) {
@@ -426,6 +524,7 @@ class _SessionCanvasState extends State<SessionCanvas> {
           }
         } else {
           _ensureCursorCenteredIfNeeded();
+          final DateTime now = DateTime.now();
           final bool isDoubleTapDrag = _lastPointerTapAt != null &&
               _lastPointerTapPos != null &&
               now.difference(_lastPointerTapAt!) <=
@@ -475,18 +574,13 @@ class _SessionCanvasState extends State<SessionCanvas> {
         _pointerLongPressTimer?.cancel();
         _pointerLongPressTimer = null;
         _releaseTouchButton(Offset(_virtualCursorX, _virtualCursorY));
-        _twoFingerGestureActive = true;
-        _twoFingerMoved = false;
-        _twoFingerKind = _TwoFingerGestureKind.undecided;
-        _twoFingerStartPositions
-          ..clear()
-          ..addAll(_activeTouches);
-        _twoFingerScrollRemainderV = 0.0;
-        final pts = _activeTouches.values.toList(growable: false);
-        _pinchStartDistance = (pts[0] - pts[1]).distance.clamp(1.0, 10000.0);
-        _pinchBaseZoom = widget.viewportController.zoom;
-        _twoFingerFocalDown = (pts[0] + pts[1]) / 2.0;
-        _lastTwoFingerFocal = _twoFingerFocalDown;
+        _lastPointerTapAt = null;
+        _lastPointerTapPos = null;
+        _startTwoFingerGesture(
+          _activeTouches,
+          widget.viewportController.zoom,
+          canTap: true,
+        );
       }
       return;
     }
@@ -518,9 +612,21 @@ class _SessionCanvasState extends State<SessionCanvas> {
         return;
       }
       _activeTouches[event.pointer] = event.localPosition;
-      _touchUpdatedAt[event.pointer] = DateTime.now();
-      if (_activeTouches.length >= 2) {
-        final entries = _activeTouches.entries.take(2).toList(growable: false);
+      _touchUpdatedAt[event.pointer] = event.timeStamp;
+      if (_touchPhase == _TouchPhase.retap) {
+        final candidate = _retapCandidate!;
+        candidate.trackPosition(event);
+        if (candidate.withinSlop || _activeTouches.length != 2) return;
+        _retapCandidate = null;
+        _survivingTouch = null;
+        _startTwoFingerGesture(
+          candidate.startPositions,
+          candidate.startZoom,
+          canTap: false,
+        );
+      }
+      if (_touchPhase == _TouchPhase.twoFingerGesture) {
+        final entries = _activeTouches.entries.toList(growable: false);
         final int id0 = entries[0].key;
         final int id1 = entries[1].key;
         final Offset p0 = entries[0].value;
@@ -605,7 +711,7 @@ class _SessionCanvasState extends State<SessionCanvas> {
         return;
       }
 
-      if (_twoFingerGestureActive) {
+      if (_touchPhase != _TouchPhase.singleTouch) {
         return;
       }
 
@@ -744,44 +850,44 @@ class _SessionCanvasState extends State<SessionCanvas> {
 
   void _handlePointerUp(PointerUpEvent event) {
     if (event.kind == PointerDeviceKind.touch) {
-      _activeTouches.remove(event.pointer);
+      if (_activeTouches.remove(event.pointer) == null) return;
       _touchUpdatedAt.remove(event.pointer);
       _pointerLongPressTimer?.cancel();
       _pointerLongPressTimer = null;
-      if (_twoFingerGestureActive) {
-        if (_activeTouches.isEmpty) {
-          if (!_twoFingerMoved) {
-            final Offset remote = widget.inputMode == InputMode.pointer
-                ? Offset(_virtualCursorX, _virtualCursorY)
-                : (widget.viewportController
-                        .viewportToRemote(_twoFingerFocalDown) ??
-                    Offset(_virtualCursorX, _virtualCursorY));
-            final int mask = _secondaryButtonMask();
-            unawaited(
-              widget.controller.sendPointerEvent(
-                x: remote.dx.round(),
-                y: remote.dy.round(),
-                buttonMask: mask,
-                down: true,
-              ),
-            );
-            unawaited(
-              widget.controller.sendPointerEvent(
-                x: remote.dx.round(),
-                y: remote.dy.round(),
-                buttonMask: mask,
-                down: false,
-              ),
-            );
+      switch (_touchPhase) {
+        case _TouchPhase.twoFingerGesture:
+          if (_twoFingerCanTap &&
+              !_twoFingerMoved &&
+              _twoFingerKind == _TwoFingerGestureKind.undecided) {
+            _touchPhase = _TouchPhase.awaitingSecondaryTap;
+          } else {
+            _clearTwoFingerGesture();
+            _enterPassiveSurvivor(event.timeStamp);
           }
-          _twoFingerGestureActive = false;
-          _twoFingerMoved = false;
-          _twoFingerKind = _TwoFingerGestureKind.undecided;
-          _twoFingerStartPositions.clear();
-          _twoFingerScrollRemainderV = 0.0;
-          _lastTwoFingerFocal = null;
-        }
-        return;
+          return;
+        case _TouchPhase.awaitingSecondaryTap:
+          final Offset cursor = Offset(_virtualCursorX, _virtualCursorY);
+          final Offset remote = widget.inputMode == InputMode.pointer
+              ? cursor
+              : widget.viewportController
+                      .viewportToRemote(_twoFingerFocalDown) ??
+                  cursor;
+          _clearTwoFingerGesture();
+          _touchPhase = _TouchPhase.singleTouch;
+          _clickTouchButton(remote, _secondaryButtonMask());
+          return;
+        case _TouchPhase.retap:
+          _handleRetapUp(event);
+          return;
+        case _TouchPhase.passiveSurvivor:
+          _survivingTouch = null;
+          _touchPhase = _TouchPhase.singleTouch;
+          return;
+        case _TouchPhase.interrupted:
+          if (_activeTouches.isEmpty) _touchPhase = _TouchPhase.singleTouch;
+          return;
+        case _TouchPhase.singleTouch:
+          break;
       }
       if (widget.inputMode == InputMode.directTouch) {
         final remote =
@@ -793,24 +899,9 @@ class _SessionCanvasState extends State<SessionCanvas> {
       } else if (!_pointerModeMoved && _activeTouches.isEmpty) {
         _lastPointerTapAt = DateTime.now();
         _lastPointerTapPos = event.localPosition;
-        final int mask = _primaryButtonMask();
-        final int x = _virtualCursorX.round();
-        final int y = _virtualCursorY.round();
-        unawaited(
-          widget.controller.sendPointerEvent(
-            x: x,
-            y: y,
-            buttonMask: mask,
-            down: true,
-          ),
-        );
-        unawaited(
-          widget.controller.sendPointerEvent(
-            x: x,
-            y: y,
-            buttonMask: mask,
-            down: false,
-          ),
+        _clickTouchButton(
+          Offset(_virtualCursorX, _virtualCursorY),
+          _primaryButtonMask(),
         );
       }
       return;
@@ -833,20 +924,59 @@ class _SessionCanvasState extends State<SessionCanvas> {
     );
   }
 
-  void _handlePointerCancel(PointerCancelEvent event) {
-    _activeTouches.remove(event.pointer);
-    _touchUpdatedAt.remove(event.pointer);
-    _pointerLongPressTimer?.cancel();
-    _pointerLongPressTimer = null;
-    if (_activeTouches.isEmpty) {
-      _twoFingerGestureActive = false;
-      _twoFingerMoved = false;
-      _twoFingerKind = _TwoFingerGestureKind.undecided;
-      _twoFingerStartPositions.clear();
-      _twoFingerScrollRemainderV = 0.0;
-      _lastTwoFingerFocal = null;
+  void _enterPassiveSurvivor(Duration timeStamp) {
+    final int survivor = _activeTouches.keys.single;
+    _survivingTouch = survivor;
+    _touchUpdatedAt[survivor] = timeStamp;
+    _touchPhase = _TouchPhase.passiveSurvivor;
+  }
+
+  void _handleRetapUp(PointerUpEvent event) {
+    final candidate = _retapCandidate!;
+    candidate.trackPosition(event);
+    if (event.pointer != candidate.pointer) {
+      _survivingTouch = null;
+      return;
     }
-    _releaseTouchButton(Offset(_virtualCursorX, _virtualCursorY));
+
+    _retapCandidate = null;
+    if (_survivingTouch == null) {
+      _touchPhase = _TouchPhase.singleTouch;
+    } else {
+      _enterPassiveSurvivor(event.timeStamp);
+    }
+    if (!candidate.withinSlop ||
+        event.timeStamp - candidate.downTime > _RetapCandidate.maxDuration) {
+      return;
+    }
+
+    if (widget.inputMode == InputMode.pointer) {
+      _clickTouchButton(
+        Offset(_virtualCursorX, _virtualCursorY),
+        _primaryButtonMask(),
+      );
+      return;
+    }
+
+    final Offset? remote =
+        widget.viewportController.viewportToRemote(event.localPosition);
+    if (!candidate.hasDesktopHit || remote == null) return;
+    _virtualCursorX = remote.dx;
+    _virtualCursorY = remote.dy;
+    _virtualCursorInitialized = true;
+    widget.viewportController.setFocusRemoteY(remote.dy);
+    _bumpCursorPaint();
+    _clickTouchButton(remote, _primaryButtonMask());
+  }
+
+  void _handlePointerCancel(PointerCancelEvent event) {
+    if (event.kind == PointerDeviceKind.touch) {
+      if (_activeTouches.remove(event.pointer) != null) {
+        _touchUpdatedAt.remove(event.pointer);
+        _interruptTouches();
+      }
+      return;
+    }
     if (_pressedMouseButtonMask != 0) {
       final int mouseMask = _pressedMouseButtonMask;
       _pressedMouseButtonMask = 0;
