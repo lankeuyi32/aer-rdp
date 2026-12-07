@@ -65,46 +65,23 @@ void main() {
     expect(store.layout.items, hasLength(2));
 
     await tap(open);
-    final escRow = find.byKey(
+    final escKeycap = find.byKey(
       AerKeys.shortcutItemRow(defaults.dockItems.first.id),
     );
-    await tap(find.descendant(of: escRow, matching: find.byTooltip('下移')));
-    await tap(find.byKey(AerKeys.shortcutEditorAddButton));
-    final form = find.byKey(AerKeys.shortcutItemDialog);
-    await tap(find.descendant(of: form, matching: find.text('常驻底栏')));
-    await tap(find.descendant(of: form, matching: find.text('Ctrl')));
-    await tap(find.byKey(AerKeys.shortcutItemMainKey));
-    await tap(
-      find.descendant(
-        of: find.byKey(AerKeys.shortcutKeyPickerDialog),
-        matching: find.text('Del'),
-      ),
+    await tap(escKeycap);
+    final label = find.byKey(AerKeys.shortcutItemLabel);
+    await tester.ensureVisible(label);
+    await tester.enterText(label, 'Exit');
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: escKeycap, matching: find.text('Exit')),
+      findsOneWidget,
     );
-    await tap(find.byKey(AerKeys.shortcutItemSaveButton));
-    expect(store.layout.items, hasLength(2));
+    expect(store.layout.dockItems.first.label, 'Esc');
     await tap(find.byKey(AerKeys.shortcutEditorSaveButton));
 
-    expect(store.layout.dockItems.map((item) => item.label), [
-      'Tab',
-      'Esc',
-      'Ctrl+Del',
-    ]);
-    expect(store.layout.dockItems.last.keys, [
-      StickyModifier.ctrl.scancode,
-      const ScancodeSpec(0x53, extended: true),
-    ]);
-
-    await tap(open);
-    await tap(find.descendant(of: escRow, matching: find.byTooltip('编辑')));
-    await tap(find.descendant(of: form, matching: find.text('展开面板')));
-    await tap(find.byKey(AerKeys.shortcutItemSaveButton));
-    final tabRow = find.byKey(
-      AerKeys.shortcutItemRow(defaults.dockItems[1].id),
-    );
-    await tap(find.descendant(of: tabRow, matching: find.byTooltip('删除')));
-    await tap(find.byKey(AerKeys.shortcutEditorSaveButton));
-    expect(store.layout.trayItems.single.label, 'Esc');
-    expect(store.layout.dockItems.single.label, 'Ctrl+Del');
+    expect(store.layout.dockItems.map((item) => item.label), ['Exit', 'Tab']);
+    expect(find.byKey(AerKeys.shortcutEditorDialog), findsNothing);
   });
 
   testWidgets(

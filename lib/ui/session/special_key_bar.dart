@@ -57,44 +57,14 @@ class SpecialKeyBar extends StatelessWidget {
       key: ValueKey(item.id),
       label: item.label,
       tooltip: inTray ? item.label : null,
-      minWidth: inTray ? 0 : 36,
-      horizontalPadding: inTray ? 4 : 9,
+      inTray: inTray,
       onTap: () => _sendShortcut(item),
-    );
-  }
-
-  Widget _buildTray(List<ShortcutItem> items, double height) {
-    return SizedBox(
-      key: AerKeys.specialKeyBarExpandedPanel,
-      height: height,
-      child: items.isEmpty
-          ? const Center(child: Text('展开面板中没有快捷键'))
-          : LayoutBuilder(
-              builder: (context, constraints) => GridView.builder(
-                primary: false,
-                padding: const EdgeInsets.all(8),
-                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: (constraints.maxWidth / 64)
-                      .floor()
-                      .clamp(1, 6)
-                      .toInt(),
-                  mainAxisExtent: ShortcutKeycap._height,
-                  mainAxisSpacing: 6,
-                  crossAxisSpacing: 6,
-                ),
-                itemCount: items.length,
-                itemBuilder: (context, index) =>
-                    _keycap(items[index], inTray: true),
-              ),
-            ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
     final effectiveLayout = layout ?? ShortcutLayout.defaults();
-    final dockItems = effectiveLayout.dockItems;
     final media = MediaQuery.of(context);
     final trayHeight =
         (media.size.height -
@@ -104,26 +74,110 @@ class SpecialKeyBar extends StatelessWidget {
                 barHeight)
             .clamp(0.0, expandedPanelHeight);
 
-    final dockControls = [
-      for (final item in dockItems.take(2)) _keycap(item),
-      for (final mod in StickyModifier.values)
-        ShortcutKeycap(
-          label: mod.label,
-          selected: activeModifiers.contains(mod),
-          isStickyIndicator: true,
-          onTap: () => onToggleModifier(mod),
-        ),
-      for (final item in dockItems.skip(2)) _keycap(item),
-    ];
+    return ShortcutBarSurface(
+      docked: true,
+      expanded: expanded,
+      trayHeight: trayHeight,
+      trayChildren: [
+        if (expanded)
+          for (final item in effectiveLayout.trayItems)
+            _keycap(item, inTray: true),
+      ],
+      dockKeys: [for (final item in effectiveLayout.dockItems) _keycap(item)],
+      modifierKeys: [
+        for (final mod in StickyModifier.values)
+          ShortcutKeycap(
+            label: mod.label,
+            selected: activeModifiers.contains(mod),
+            isStickyIndicator: true,
+            onTap: () => onToggleModifier(mod),
+          ),
+      ],
+      keyboardVisible: keyboardVisible,
+      onToggleKeyboard: onToggleKeyboard,
+      onToggleExpanded: onToggleExpanded,
+      bottomSafeInset: bottomSafeInset,
+    );
+  }
+}
 
+/// Visual layout shared by the live shortcut bar and its editor preview.
+class ShortcutBarSurface extends StatelessWidget {
+  const ShortcutBarSurface({
+    super.key,
+    required this.expanded,
+    required this.trayHeight,
+    required this.trayChildren,
+    required this.dockKeys,
+    required this.modifierKeys,
+    this.docked = false,
+    this.trayAddKey,
+    this.dockAddKey,
+    this.trayScrollController,
+    this.dockScrollController,
+    this.keyboardVisible = false,
+    this.showKeyboard = false,
+    this.onToggleKeyboard,
+    this.onToggleExpanded,
+    this.bottomSafeInset = 0,
+  });
+
+  final bool expanded;
+  final double trayHeight;
+  final List<Widget> trayChildren;
+  final List<Widget> dockKeys;
+  final List<Widget> modifierKeys;
+  final bool docked;
+  final Widget? trayAddKey;
+  final Widget? dockAddKey;
+  final ScrollController? trayScrollController;
+  final ScrollController? dockScrollController;
+  final bool keyboardVisible;
+  final bool showKeyboard;
+  final VoidCallback? onToggleKeyboard;
+  final VoidCallback? onToggleExpanded;
+  final double bottomSafeInset;
+
+  Widget _buildTray() {
+    final children = [?trayAddKey, ...trayChildren];
+    return SizedBox(
+      key: AerKeys.specialKeyBarExpandedPanel,
+      height: trayHeight,
+      child: children.isEmpty
+          ? const Center(child: Text('展开面板中没有快捷键'))
+          : LayoutBuilder(
+              builder: (context, constraints) => GridView.builder(
+                controller: trayScrollController,
+                primary: false,
+                padding: const EdgeInsets.all(8),
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: (constraints.maxWidth / 64)
+                      .floor()
+                      .clamp(1, 6)
+                      .toInt(),
+                  mainAxisExtent: ShortcutKeycap.height,
+                  mainAxisSpacing: 6,
+                  crossAxisSpacing: 6,
+                ),
+                itemCount: children.length,
+                itemBuilder: (context, index) => children[index],
+              ),
+            ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final hasKeyboard = showKeyboard || onToggleKeyboard != null;
     return Opacity(
-      opacity: 0.96,
+      opacity: docked ? 1.0 : 0.96,
       child: Material(
         key: AerKeys.specialKeyBar,
         color: colors.surfaceContainerHigh,
         elevation: 6,
         shadowColor: colors.shadow,
-        borderRadius: BorderRadius.circular(24),
+        borderRadius: docked ? BorderRadius.zero : BorderRadius.circular(24),
         clipBehavior: Clip.antiAlias,
         child: Padding(
           padding: EdgeInsets.only(bottom: bottomSafeInset),
@@ -131,23 +185,29 @@ class SpecialKeyBar extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              if (expanded) _buildTray(effectiveLayout.trayItems, trayHeight),
+              if (expanded) _buildTray(),
               SizedBox(
-                height: barHeight,
+                height: SpecialKeyBar.barHeight,
                 child: Row(
                   children: [
                     Expanded(
                       child: SingleChildScrollView(
+                        controller: dockScrollController,
                         scrollDirection: Axis.horizontal,
                         padding: const EdgeInsets.symmetric(horizontal: 8),
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           spacing: 5,
-                          children: dockControls,
+                          children: [
+                            ...dockKeys.take(2),
+                            ...modifierKeys,
+                            ...dockKeys.skip(2),
+                          ],
                         ),
                       ),
                     ),
-                    if (onToggleKeyboard != null)
+                    ?dockAddKey,
+                    if (hasKeyboard)
                       IconButton(
                         key: AerKeys.specialKeyBarKeyboardToggle,
                         icon: Icon(
@@ -157,7 +217,11 @@ class SpecialKeyBar extends StatelessWidget {
                           color: keyboardVisible ? colors.primary : null,
                         ),
                         iconSize: 20,
-                        tooltip: keyboardVisible ? '收起软键盘' : '呼出软键盘',
+                        tooltip: onToggleKeyboard == null
+                            ? '软键盘（固定控件）'
+                            : keyboardVisible
+                            ? '收起软键盘'
+                            : '呼出软键盘',
                         visualDensity: VisualDensity.compact,
                         onPressed: onToggleKeyboard,
                       ),
@@ -175,7 +239,7 @@ class SpecialKeyBar extends StatelessWidget {
                         visualDensity: VisualDensity.compact,
                         onPressed: onToggleExpanded,
                       ),
-                    if (onToggleKeyboard != null || onToggleExpanded != null)
+                    if (hasKeyboard || onToggleExpanded != null)
                       const SizedBox(width: 4),
                   ],
                 ),
@@ -195,24 +259,33 @@ class ShortcutKeycap extends StatelessWidget {
     this.label,
     this.icon,
     this.tooltip,
+    this.tooltipTriggerMode,
     required this.onTap,
     this.selected = false,
     this.isStickyIndicator = false,
     this.subtle = false,
-    this.minWidth = 36.0,
-    this.horizontalPadding = 9.0,
-  }) : assert(label != null || icon != null);
+    bool inTray = false,
+    this.highlighted = false,
+    this.dimmed = false,
+    double? minWidth,
+    double? horizontalPadding,
+  }) : minWidth = minWidth ?? (inTray ? 0 : 36),
+       horizontalPadding = horizontalPadding ?? (inTray ? 4 : 9),
+       assert(label != null || icon != null);
 
-  static const double _height = 31;
+  static const double height = 31;
   static const _borderRadius = BorderRadius.all(Radius.circular(16));
 
   final String? label;
   final IconData? icon;
   final String? tooltip;
-  final VoidCallback onTap;
+  final TooltipTriggerMode? tooltipTriggerMode;
+  final VoidCallback? onTap;
   final bool selected;
   final bool isStickyIndicator;
   final bool subtle;
+  final bool highlighted;
+  final bool dimmed;
   final double minWidth;
   final double horizontalPadding;
 
@@ -221,22 +294,29 @@ class ShortcutKeycap extends StatelessWidget {
     final colors = Theme.of(context).colorScheme;
     final color = selected
         ? colors.onPrimaryContainer
+        : dimmed
+        ? colors.onSurfaceVariant.withValues(alpha: 0.55)
         : colors.onSurfaceVariant;
     final background = selected
         ? colors.primaryContainer
         : (subtle ? Colors.transparent : colors.surfaceContainerHighest);
 
     final button = Semantics(
-      button: true,
+      button: onTap != null,
       selected: selected,
       child: Material(
         color: background,
-        borderRadius: _borderRadius,
+        shape: RoundedRectangleBorder(
+          borderRadius: _borderRadius,
+          side: highlighted
+              ? BorderSide(color: colors.primary, width: 2)
+              : BorderSide.none,
+        ),
         child: InkWell(
           borderRadius: _borderRadius,
           onTap: onTap,
           child: Container(
-            height: _height,
+            height: height,
             constraints: BoxConstraints(minWidth: minWidth),
             padding: EdgeInsets.symmetric(horizontal: horizontalPadding),
             child: Row(
@@ -280,7 +360,8 @@ class ShortcutKeycap extends StatelessWidget {
     return message != null && message.isNotEmpty
         ? Tooltip(
             message: message,
-            excludeFromSemantics: label != null,
+            triggerMode: tooltipTriggerMode,
+            excludeFromSemantics: label != null && onTap != null,
             child: button,
           )
         : button;
