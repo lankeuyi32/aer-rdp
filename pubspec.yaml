@@ -1,7 +1,7 @@
 name: aer_rdp
 description: Personal-use RDP client prioritizing Android experience with basic iPad compatibility.
 publish_to: "none"
-version: 0.2.2+4
+version: 0.2.3+5
 
 environment:
   sdk: ^3.10.0
