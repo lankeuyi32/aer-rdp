@@ -69,6 +69,8 @@ abstract final class AerKeys {
       ValueKey<String>('special_key_bar');
   static const ValueKey<String> specialKeyBarKeyboardToggle =
       ValueKey<String>('special_key_bar_keyboard_toggle');
+  static const ValueKey<String> specialKeyBarExpandToggle =
+      ValueKey<String>('special_key_bar_expand_toggle');
 }
 
 Future<void> pumpAerRdpApp(
@@ -236,8 +238,14 @@ Future<void> openCommandBarAndTap(
   ValueKey<String> buttonKey,
 ) async {
   if (find.byKey(buttonKey).evaluate().isEmpty) {
-    await tester.tap(find.byKey(AerKeys.commandBarPill));
-    await tester.pumpAndSettle();
+    final Finder expandToggle = find.byKey(AerKeys.specialKeyBarExpandToggle);
+    if (expandToggle.evaluate().isNotEmpty) {
+      await tester.tap(expandToggle);
+      await tester.pumpAndSettle();
+    } else if (find.byKey(AerKeys.commandBarPill).evaluate().isNotEmpty) {
+      await tester.tap(find.byKey(AerKeys.commandBarPill));
+      await tester.pumpAndSettle();
+    }
   }
   expect(find.byKey(buttonKey), findsOneWidget);
   await tester.tap(find.byKey(buttonKey));

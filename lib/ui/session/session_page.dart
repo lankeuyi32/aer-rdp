@@ -17,7 +17,6 @@ import '../../services/scancode_mapper.dart';
 import '../aer_keys.dart';
 import 'auth_prompt_dialog.dart';
 import 'cert_trust_dialog.dart';
-import 'command_bar_pill.dart';
 import 'session_canvas.dart';
 import 'special_key_bar.dart';
 import 'viewport_controller.dart';
@@ -85,7 +84,7 @@ class _SessionPageState extends State<SessionPage>
   bool _keyboardVisible = false;
   bool _imeActuallyOpened = false;
   bool _shortcutTrayExpanded = false;
-  bool _muted = false;
+  DateTime? _lastBackPressAt;
 
   String? _hudBannerText;
   Timer? _hudBannerTimer;
@@ -122,7 +121,6 @@ class _SessionPageState extends State<SessionPage>
       remoteHeight: initH,
       initialStretch: widget.profile.displayConfig.stretchToFill,
     );
-    _viewportController.addListener(_onViewportStateChanged);
     _audioSink = widget.audioSinkController ?? AudioSinkController();
     _inputMode = widget.profile.inputConfig.defaultMode;
     _eventSub = widget.controller.events.listen(_onSessionEvent);
@@ -156,12 +154,6 @@ class _SessionPageState extends State<SessionPage>
           bitsPerSample: initAudio.bitsPerSample,
         ),
       );
-    }
-  }
-
-  void _onViewportStateChanged() {
-    if (mounted) {
-      setState(() {});
     }
   }
 
@@ -306,7 +298,6 @@ class _SessionPageState extends State<SessionPage>
     unawaited(_releaseAllKeysAndModifiers());
     unawaited(_audioSink.stop());
     _focusNode.dispose();
-    _viewportController.removeListener(_onViewportStateChanged);
     _viewportController.dispose();
     super.dispose();
   }
@@ -582,6 +573,7 @@ class _SessionPageState extends State<SessionPage>
 
   Future<void> _disconnect() async {
     if (_endedCalled || _disconnecting) return;
+    _lastBackPressAt = null;
     _disconnecting = true;
     if (_videoTextureId != null) setState(_disposeVideoTexture);
     widget.onDisconnectRequested?.call();
@@ -902,19 +894,6 @@ class _SessionPageState extends State<SessionPage>
   @override
   bool onFocusReceived() => false;
 
-  void _handleResetOrFill() {
-    if (_viewportController.zoom > 1.01 ||
-        _viewportController.panOffset != Offset.zero) {
-      _viewportController.reset();
-      _showHudBanner('已重置画面缩放');
-    } else {
-      _viewportController.toggleStretchToFill();
-      _showHudBanner(
-        _viewportController.stretchToFill ? '显示：铺满全屏（无黑边）' : '显示：等比例适应',
-      );
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final EdgeInsets safePadding = MediaQuery.viewPaddingOf(context);
@@ -925,11 +904,13 @@ class _SessionPageState extends State<SessionPage>
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
         if (_shortcutTrayExpanded) {
+          _lastBackPressAt = null;
           setState(() {
             _shortcutTrayExpanded = false;
             _touchResetEpoch++;
           });
         } else if (_keyboardVisible) {
+          _lastBackPressAt = null;
           _imeActuallyOpened = false;
           _closeTextInput();
           setState(() {
@@ -941,7 +922,15 @@ class _SessionPageState extends State<SessionPage>
           }
           unawaited(_setImmersiveMode(true));
         } else {
-          _showHudBanner('请使用悬浮菜单中的红色挂断键退出远程会话');
+          final now = DateTime.now();
+          if (_lastBackPressAt != null &&
+              now.difference(_lastBackPressAt!) <= const Duration(seconds: 2)) {
+            _lastBackPressAt = null;
+            unawaited(_disconnect());
+          } else {
+            _lastBackPressAt = now;
+            _showHudBanner('再按一次返回退出远程会话');
+          }
         }
       },
       child: Scaffold(
@@ -959,18 +948,27 @@ class _SessionPageState extends State<SessionPage>
           onKeyEvent: _handleKeyEvent,
           child: LayoutBuilder(
             builder: (context, constraints) {
-              final double restingBarHeight =
-                  SpecialKeyBar.barHeight + safePadding.bottom;
+              final int dockRows =
+                  (widget.shortcutLayout ?? ShortcutLayout.defaults()).dockRows;
+              final double dockHeight =
+                  SpecialKeyBar.dockHeightForRows(dockRows);
+              final double restingBarHeight = dockHeight + safePadding.bottom;
               final double trayExtraHeight = _shortcutTrayExpanded
-                  ? SpecialKeyBar.expandedPanelHeight
+                  ? SpecialKeyBar.computeTrayHeight(
+                      context,
+                      bottomSafeInset:
+                          imeBottom > 0 ? 0.0 : safePadding.bottom,
+                      dockRows: dockRows,
+                    )
                   : 0.0;
-              final double activeBottomOverlay = SpecialKeyBar.barHeight +
+              final double activeBottomOverlay = dockHeight +
                   trayExtraHeight +
                   (imeBottom > 0 ? imeBottom : safePadding.bottom);
-              final double canvasImeObstruction = (imeBottom > 0
-                      ? math.max(0.0, imeBottom - safePadding.bottom)
-                      : 0.0) +
-                  trayExtraHeight;
+              final double imeObstruction = imeBottom > 0
+                  ? math.max(0.0, imeBottom - safePadding.bottom)
+                  : 0.0;
+              final double canvasTotalObstruction =
+                  imeObstruction + trayExtraHeight;
 
               return Stack(
                 children: [
@@ -988,7 +986,8 @@ class _SessionPageState extends State<SessionPage>
                       textureId: _videoTextureId,
                       frameRevisionListenable: _frameRevision,
                       touchResetEpoch: _touchResetEpoch,
-                      bottomObstruction: canvasImeObstruction,
+                      bottomObstruction: canvasTotalObstruction,
+                      autoLiftObstruction: imeObstruction,
                       targetFps: widget.profile.displayConfig.targetFps,
                       customMaxBandwidthMbps:
                           widget.profile.displayConfig.bandwidthMode ==
@@ -1055,42 +1054,6 @@ class _SessionPageState extends State<SessionPage>
                         ),
                       ),
                     ),
-                  CommandBarPill(
-                    areaSize: Size(
-                      constraints.maxWidth,
-                      math.max(80.0, constraints.maxHeight - activeBottomOverlay),
-                    ),
-                    safePadding: safePadding.copyWith(bottom: 0),
-                    inputMode: _inputMode,
-                    muted: _muted,
-                    stretchToFill: _viewportController.stretchToFill,
-                    onDisconnect: () => unawaited(_disconnect()),
-                    onToggleInputMode: () {
-                      setState(() {
-                        _inputMode = _inputMode == InputMode.directTouch
-                            ? InputMode.pointer
-                            : InputMode.directTouch;
-                        _touchResetEpoch++;
-                      });
-                      _showHudBanner(
-                        _inputMode == InputMode.pointer
-                            ? '鼠标指针模式：单指滑动移鼠 · 单击左键 · 双指点按右键'
-                            : '触控直点模式：点哪按哪 · 双指滚动与缩放',
-                      );
-                    },
-                    onToggleMute: () {
-                      if (widget.profile.audioConfig.mode != AudioMode.local) {
-                        _showHudBanner(
-                          '当前连接未开启本机播放，请在设备设置中将声音改为「本机播放」',
-                        );
-                        return;
-                      }
-                      setState(() => _muted = !_muted);
-                      unawaited(_audioSink.setMuted(_muted));
-                      _showHudBanner(_muted ? '已静音远程音频' : '已开启远程音频');
-                    },
-                    onResetZoom: _handleResetOrFill,
-                  ),
                   Positioned(
                     left: 0,
                     right: 0,
@@ -1115,6 +1078,7 @@ class _SessionPageState extends State<SessionPage>
                           _touchResetEpoch++;
                         });
                       },
+                      onDisconnect: () => unawaited(_disconnect()),
                     ),
                   ),
                 ],

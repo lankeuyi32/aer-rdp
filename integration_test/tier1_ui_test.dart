@@ -474,7 +474,7 @@ void main() {
       expectNoOverflowErrors(tester);
     });
 
-    testWidgets('T1-FA08-05 Floating command bar pill reposition and controls', (
+    testWidgets('T1-FA08-05 Special key bar expanded tray disconnect control', (
       WidgetTester tester,
     ) async {
       await pumpAerRdpApp(tester);
@@ -486,18 +486,12 @@ void main() {
       );
       await enterSessionHandlingPrompts(tester, profileName: 'PillHost');
 
-      final Finder pill = find.byKey(AerKeys.commandBarPill);
-      expect(pill, findsOneWidget);
-      await tester.drag(pill, const Offset(60, 40));
-      await tester.pumpAndSettle();
-      await tester.tap(pill);
+      expect(find.byKey(AerKeys.commandBarPill), findsNothing);
+      await tester.tap(find.byKey(AerKeys.specialKeyBarExpandToggle));
       await tester.pumpAndSettle();
 
       expect(find.byKey(AerKeys.commandBarDisconnect), findsOneWidget);
-      expect(find.byKey(AerKeys.commandBarInputMode), findsOneWidget);
       expect(find.byKey(AerKeys.specialKeyBarKeyboardToggle), findsOneWidget);
-      expect(find.byKey(AerKeys.commandBarMute), findsOneWidget);
-      expect(find.byKey(AerKeys.commandBarZoomReset), findsOneWidget);
     });
   });
 

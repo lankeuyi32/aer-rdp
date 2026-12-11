@@ -70,6 +70,7 @@ class SessionCanvas extends StatefulWidget {
     this.frameRevisionListenable,
     this.touchResetEpoch = 0,
     this.bottomObstruction = 0.0,
+    this.autoLiftObstruction,
     this.targetFps = 60,
     this.customMaxBandwidthMbps,
     this.onPointerDownFocus,
@@ -85,6 +86,7 @@ class SessionCanvas extends StatefulWidget {
   final ValueListenable<int>? frameRevisionListenable;
   final int touchResetEpoch;
   final double bottomObstruction;
+  final double? autoLiftObstruction;
   final int targetFps;
 
   /// Retained for existing callers. Frame presentation is paced by [targetFps].
@@ -1105,16 +1107,27 @@ class _SessionCanvasState extends State<SessionCanvas> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final size = constraints.biggest;
+        final double clampedBottom = ViewportController.clampObstruction(
+          widget.bottomObstruction,
+          size.height,
+        );
+        final double clampedAutoLift = ViewportController.clampObstruction(
+          widget.autoLiftObstruction ?? widget.bottomObstruction,
+          size.height,
+        );
         if (widget.viewportController.viewportSize != size ||
-            (widget.viewportController.bottomObstruction -
-                        widget.bottomObstruction)
-                    .abs() >
+            (widget.viewportController.bottomObstruction - clampedBottom)
+                    .abs() >=
+                0.25 ||
+            (widget.viewportController.autoLiftObstruction - clampedAutoLift)
+                    .abs() >=
                 0.25) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (!mounted) return;
             widget.viewportController.updateLayoutMetrics(
               viewportSize: size,
               bottomObstruction: widget.bottomObstruction,
+              autoLiftObstruction: widget.autoLiftObstruction,
             );
           });
         }
