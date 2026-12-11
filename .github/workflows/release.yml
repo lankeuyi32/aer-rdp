@@ -1,0 +1,187 @@
+name: Build & Publish Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-android:
+    name: Build Android Release APK (arm64-v8a & x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install native build dependencies and Android NDK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm
+          NDK_VERSION="27.3.13750724"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain (Android targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android-arm64-x64
+
+      - name: Setup Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build Android Release APK
+        run: |
+          chmod +x scripts/build-android.sh scripts/build-rust-android.sh
+          ./scripts/build-android.sh --release
+          cp build/app/outputs/flutter-apk/app-release.apk aer-rdp.apk
+          ls -lh aer-rdp.apk
+
+      - name: Upload aer-rdp.apk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aer-rdp-apk
+          path: aer-rdp.apk
+          if-no-files-found: error
+          retention-days: 30
+
+  build-ipa:
+    name: Build Unsigned IPA (iPadOS / iOS arm64)
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Install Rust toolchain (aarch64-apple-ios)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-arm64
+
+      - name: Precheck Rust FFI static library for iOS arm64
+        run: |
+          cargo build --locked --release --target aarch64-apple-ios -p rdp-ffi
+          ls -lh target/aarch64-apple-ios/release/librdp_ffi.a
+
+      - name: Setup Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install Dart & CocoaPods dependencies
+        run: |
+          flutter --version
+          flutter pub get
+          flutter build ios --release --no-codesign --config-only
+          (cd ios && pod install)
+
+      - name: Run Flutter static analysis & unit tests
+        run: |
+          flutter analyze
+          flutter test
+
+      - name: Build unsigned iOS / iPadOS Runner.app
+        run: |
+          flutter build ios --release --no-codesign
+
+      - name: Package sideload-ready IPA (Sideloadly / SideStore / AltStore)
+        run: |
+          test -d build/ios/iphoneos/Runner.app
+          rm -rf Payload aer-rdp-ipad.ipa
+          mkdir -p Payload
+          cp -R build/ios/iphoneos/Runner.app Payload/Runner.app
+          ditto -c -k --sequesterRsrc --keepParent Payload aer-rdp-ipad.ipa
+          ls -lh aer-rdp-ipad.ipa
+
+      - name: Upload aer-rdp-ipad.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aer-rdp-ipad-ipa
+          path: aer-rdp-ipad.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-android, build-ipa]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Android APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: aer-rdp-apk
+          path: release-assets
+
+      - name: Download iPadOS IPA artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: aer-rdp-ipad-ipa
+          path: release-assets
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -lh release-assets
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              release-assets/aer-rdp.apk \
+              release-assets/aer-rdp-ipad.ipa \
+              --clobber
+          else
+            gh release create "$TAG" \
+              release-assets/aer-rdp.apk \
+              release-assets/aer-rdp-ipad.ipa \
+              --title "$TAG" \
+              --generate-notes
+          fi
