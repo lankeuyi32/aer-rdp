@@ -461,7 +461,7 @@ void main() {
       expect(find.byKey(AerKeys.sessionPage), findsOneWidget);
     });
 
-    testWidgets('T2-FA08-05 Command bar pill clamps inside SafeArea corners', (
+    testWidgets('T2-FA08-05 Special key bar stays bounded inside SafeArea', (
       WidgetTester tester,
     ) async {
       await pumpAerRdpApp(tester, surfaceSize: const Size(412, 915));
@@ -473,12 +473,11 @@ void main() {
       );
       await enterSessionHandlingPrompts(tester, profileName: 'SafeAreaPillHost');
 
-      final Finder pill = find.byKey(AerKeys.commandBarPill);
-      await tester.drag(pill, const Offset(-500, -500));
+      expect(find.byKey(AerKeys.commandBarPill), findsNothing);
+      expect(find.byKey(AerKeys.specialKeyBar), findsOneWidget);
+      await tester.tap(find.byKey(AerKeys.specialKeyBarExpandToggle));
       await tester.pumpAndSettle();
-      await tester.drag(pill, const Offset(1000, 1500));
-      await tester.pumpAndSettle();
-      expect(pill, findsOneWidget);
+      expect(find.byKey(AerKeys.commandBarDisconnect), findsOneWidget);
       expectNoOverflowErrors(tester);
     });
   });

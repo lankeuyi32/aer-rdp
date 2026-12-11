@@ -51,30 +51,67 @@ void main() {
       vp.setViewportSize(const Size(360, 800));
       expect(vp.computeDisplayRect(), const Rect.fromLTWH(0, 0, 360, 800));
 
-      // 1. Opening soft keyboard + SpecialKeyBar (380dp) without upper focus lifts full 380dp
-      //    so bottom of desktop (2399) sits right above the keyboard at y = 420.
+      // 1. Without a user focus target, opening keyboard does NOT auto-lift,
+      //    but manual pan still works within obstruction bounds and resets on 0.0.
       vp.setBottomObstruction(380.0);
-      final liftedRect = vp.computeDisplayRect();
-      expect(liftedRect.bottom, closeTo(420.0, 0.5));
-      expect(liftedRect.top, closeTo(-380.0, 0.5));
+      expect(vp.panOffset, Offset.zero);
+      expect(vp.computeDisplayRect(), const Rect.fromLTWH(0, 0, 360, 800));
 
-      // Tapping right above SpecialKeyBar (y = 419) maps accurately to bottom of remote desktop!
+      vp.panBy(const Offset(0, -380.0));
+      final manualRect = vp.computeDisplayRect();
+      expect(manualRect.bottom, closeTo(420.0, 0.5));
       final bottomHit = vp.viewportToRemote(const Offset(180, 419));
       expect(bottomHit, isNotNull);
       expect(bottomHit!.dy, greaterThan(2385));
 
-      // Closing keyboard restores full-screen Offset.zero cleanly.
       vp.setBottomObstruction(0.0);
       expect(vp.panOffset, Offset.zero);
       expect(vp.computeDisplayRect(), const Rect.fromLTWH(0, 0, 360, 800));
 
-      // 2. If user focused an input field in upper half (e.g. y = 30% -> 240dp on 800dp screen),
-      //    opening 380dp keyboard lifts only enough to keep focused target visible at y >= 72dp!
+      // 2. Pure overlay when shortcut tray opens (autoLiftObstruction: 0.0):
+      //    even with a lower-screen focus target, panOffset stays Offset.zero.
+      vp.setFocusRemoteY(2400 * 0.90);
+      vp.setBottomObstruction(204.0, autoLiftObstruction: 0.0);
+      expect(vp.panOffset, Offset.zero);
+      vp.setBottomObstruction(0.0, autoLiftObstruction: 0.0);
+
+      // 3. Upper-screen focus target (cursorScreenY <= safeBottom) does NOT lift.
+      //    safeBottom = 800 - 380 - 48 = 372; 30% -> 240 <= 372.
       vp.setFocusRemoteY(2400 * 0.30);
-      vp.setBottomObstruction(380.0);
-      final smartRect = vp.computeDisplayRect();
-      final double shiftedTargetY = smartRect.top + 0.30 * smartRect.height;
-      expect(shiftedTargetY, closeTo(72.0, 1.0));
+      vp.setBottomObstruction(380.0, autoLiftObstruction: 380.0);
+      expect(vp.panOffset, Offset.zero);
+      vp.setBottomObstruction(0.0, autoLiftObstruction: 0.0);
+
+      // 4. Lower-screen focus target (cursorScreenY > safeBottom) lifts locally
+      //    just enough to clear keyboard + 48px clearance margin.
+      //    60% -> 480 > 372 => neededShift = 480 - 372 = 108 (< maxShift 408).
+      vp.setFocusRemoteY(2400 * 0.60);
+      vp.setBottomObstruction(380.0, autoLiftObstruction: 380.0);
+      final localRect = vp.computeDisplayRect();
+      final double localCursorY = localRect.top + 0.60 * localRect.height;
+      expect(localCursorY, closeTo(372.0, 0.5));
+      expect(vp.panOffset.dy, closeTo(-108.0, 0.5));
+      vp.setBottomObstruction(0.0, autoLiftObstruction: 0.0);
+      expect(vp.panOffset, Offset.zero);
+
+      // 5. Extreme keyboard obstruction clamps lift by topKeepVisibleMargin (72px).
+      //    obstruction = 600 -> safeBottom = 800 - 600 - 48 = 152;
+      //    focus 30% -> 240 > 152 => neededShift = 88, maxShift = 240 - 72 = 168 -> shifts 88 to 152.
+      //    obstruction = 620 -> safeBottom = 800 - 620 - 48 = 132;
+      //    if we focus near top (20% -> 160 > 132), neededShift = 28;
+      //    if obstruction = 620 & focus 20% -> 160, what if safeBottom < 72?
+      //    maxObstructionFraction = 0.78 => maxObs = 624 => safeBottom = 800 - 624 - 48 = 128;
+      //    Use a smaller viewport height (200) where maxObs = 156 => safeBottom = 200 - 156 - 48 = -4 < 72.
+      final smallVp = ViewportController(remoteWidth: 360, remoteHeight: 200);
+      smallVp.setViewportSize(const Size(360, 200));
+      smallVp.setFocusRemoteY(199 * 0.80); // focusNormY = 0.80 -> cursorScreenY = 160
+      smallVp.setBottomObstruction(156.0, autoLiftObstruction: 156.0);
+      // safeBottom = 200 - 156 - 48 = -4; neededShift = 164; maxShift = 160 - 72 = 88.
+      final clampedRect = smallVp.computeDisplayRect();
+      final double clampedCursorY = clampedRect.top + 0.80 * clampedRect.height;
+      expect(clampedCursorY, closeTo(ViewportController.topKeepVisibleMargin, 0.5));
+      expect(smallVp.panOffset.dy, closeTo(-88.0, 0.5));
+      smallVp.dispose();
     });
   });
 

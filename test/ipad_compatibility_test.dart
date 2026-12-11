@@ -247,7 +247,7 @@ void main() {
 
   group('3. Mid-Session Orientation & Window Resize', () {
     testWidgets(
-        'CommandBarPill and SpecialKeyBar stay bounded across 1024x768 -> 768x1024 -> 507x768 -> 320x768',
+        'SpecialKeyBar and expanded tray stay bounded across 1024x768 -> 768x1024 -> 507x768 -> 320x768 without CommandBarPill',
         (WidgetTester tester) async {
       await setViewportSize(tester, const Size(1024, 768));
 
@@ -285,15 +285,12 @@ void main() {
       await tester.pumpAndSettle();
       expectNoFlutterError(tester);
 
-      // Drag CommandBarPill toward bottom-right and expand it + open SpecialKeyBar.
-      await tester.drag(
-        find.byKey(AerKeys.commandBarPill),
-        const Offset(500, 500),
-      );
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(AerKeys.commandBarPill));
-      await tester.pumpAndSettle();
+      // CommandBarPill is removed; SpecialKeyBar + expanded tray disconnect stays accessible.
+      expect(find.byKey(AerKeys.commandBarPill), findsNothing);
       expect(find.byKey(AerKeys.commandBarKeyboard), findsNothing);
+      await tester.tap(find.byKey(AerKeys.specialKeyBarExpandToggle));
+      await tester.pumpAndSettle();
+      expect(find.byKey(AerKeys.commandBarDisconnect), findsOneWidget);
       await tester.tap(find.byKey(AerKeys.specialKeyBarKeyboardToggle));
       await tester.pumpAndSettle();
       expect(find.byKey(AerKeys.specialKeyBar), findsOneWidget);
@@ -308,12 +305,12 @@ void main() {
         await tester.pumpAndSettle();
         expectNoFlutterError(tester);
 
-        final pillRect = tester.getRect(find.byKey(AerKeys.commandBarPill));
-        expect(pillRect.left, greaterThanOrEqualTo(0));
-        expect(pillRect.top, greaterThanOrEqualTo(0));
-        expect(pillRect.right, lessThanOrEqualTo(nextSize.width + 0.5));
-        expect(pillRect.bottom, lessThanOrEqualTo(nextSize.height + 0.5));
-        expect(find.byKey(AerKeys.specialKeyBar), findsOneWidget);
+        final barRect = tester.getRect(find.byKey(AerKeys.specialKeyBar));
+        expect(barRect.left, greaterThanOrEqualTo(0));
+        expect(barRect.top, greaterThanOrEqualTo(0));
+        expect(barRect.right, lessThanOrEqualTo(nextSize.width + 0.5));
+        expect(barRect.bottom, lessThanOrEqualTo(nextSize.height + 0.5));
+        expect(find.byKey(AerKeys.commandBarDisconnect), findsOneWidget);
       }
     });
   });

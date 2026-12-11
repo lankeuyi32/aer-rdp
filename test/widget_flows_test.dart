@@ -460,20 +460,8 @@ void main() {
                 ? const Rect.fromLTWH(0, 0, 800, 600)
                 : const Rect.fromLTWH(0, 75, 800, 450),
           );
-          final pill = find.byType(CommandBarPill);
-          expect(
-            tester.widget<CommandBarPill>(pill).stretchToFill,
-            stretchToFill,
-          );
-
-          await tester.tap(find.byKey(AerKeys.commandBarPill));
-          await tester.pumpAndSettle();
-          await tester.tap(find.byKey(AerKeys.commandBarZoomReset));
-          await tester.pumpAndSettle();
-          expect(
-            tester.widget<CommandBarPill>(pill).stretchToFill,
-            !stretchToFill,
-          );
+          expect(find.byType(CommandBarPill), findsNothing);
+          expect(find.byKey(AerKeys.commandBarPill), findsNothing);
           expect(profile.displayConfig.stretchToFill, stretchToFill);
         },
         variant: const TargetPlatformVariant({
@@ -1292,6 +1280,83 @@ void main() {
     expect(client.lastRequest?.profile.host, '192.168.50.8');
     expect(client.lastRequest?.initialCredentials?.username, 'quickuser');
     expect(client.lastRequest?.initialCredentials?.password, 'QuickPw!');
+  });
+
+  testWidgets(
+      'SessionPage removes CommandBarPill, disconnects via expanded tray, and supports double-back-to-exit',
+      (WidgetTester tester) async {
+    Future<(_DelayedAudioSessionController, ValueNotifier<bool>)>
+        pumpSession() async {
+      final controller = _DelayedAudioSessionController();
+      addTearDown(controller.dispose);
+      final ended = ValueNotifier<bool>(false);
+      addTearDown(ended.dispose);
+      const profile = ConnectionProfile(
+        id: 'exit-test',
+        name: 'ExitHost',
+        host: '127.0.0.1',
+        authMode: AuthMode.saved,
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: TextButton(
+                onPressed: () {
+                  Navigator.of(context).push<void>(
+                    MaterialPageRoute<void>(
+                      builder: (_) => SessionPage(
+                        profile: profile,
+                        controller: controller,
+                        certTrustStore: CertTrustStore.inMemory(),
+                        onEnded: () {
+                          ended.value = true;
+                          Navigator.of(context).pop();
+                        },
+                      ),
+                    ),
+                  );
+                },
+                child: const Text('LaunchSession'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('LaunchSession'));
+      await tester.pumpAndSettle();
+      return (controller, ended);
+    }
+
+    // 1. Verify CommandBarPill is absent and disconnect works via expanded tray header.
+    final (trayController, trayEnded) = await pumpSession();
+    expect(find.byType(CommandBarPill), findsNothing);
+    expect(find.byKey(AerKeys.commandBarPill), findsNothing);
+    expect(find.byKey(AerKeys.commandBarDisconnect), findsNothing);
+
+    await tester.tap(find.byKey(AerKeys.specialKeyBarExpandToggle));
+    await tester.pumpAndSettle();
+    expect(find.byKey(AerKeys.commandBarDisconnect), findsOneWidget);
+
+    await tester.tap(find.byKey(AerKeys.commandBarDisconnect));
+    await tester.pumpAndSettle();
+    expect(trayController.disconnectCalls, 1);
+    expect(trayEnded.value, isTrue);
+
+    // 2. Double-back-to-exit: first back press shows HUD hint without disconnecting;
+    //    second back press within 2s disconnects and exits.
+    final (backController, backEnded) = await pumpSession();
+    final NavigatorState nav = tester.state<NavigatorState>(find.byType(Navigator));
+    await nav.maybePop();
+    await tester.pump();
+    expect(find.text('再按一次返回退出远程会话'), findsOneWidget);
+    expect(backController.disconnectCalls, 0);
+    expect(backEnded.value, isFalse);
+
+    await nav.maybePop();
+    await tester.pumpAndSettle();
+    expect(backController.disconnectCalls, 1);
+    expect(backEnded.value, isTrue);
   });
 }
 

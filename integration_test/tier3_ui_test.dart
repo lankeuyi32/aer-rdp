@@ -62,7 +62,7 @@ void main() {
       expectNoOverflowErrors(tester);
     });
 
-    testWidgets('T3-07 Pointer toggle sticky Ctrl touch drag and command bar reposition', (
+    testWidgets('T3-07 Sticky Ctrl touch drag and special key bar tray toggle', (
       WidgetTester tester,
     ) async {
       await pumpAerRdpApp(tester);
@@ -74,10 +74,9 @@ void main() {
       );
       await enterSessionHandlingPrompts(tester, profileName: 'T3InputCombo');
 
-      await openCommandBarAndTap(tester, AerKeys.commandBarInputMode);
       await toggleSoftKeyboard(tester);
       await tester.drag(find.byKey(AerKeys.sessionCanvas), const Offset(40, 30));
-      await tester.drag(find.byKey(AerKeys.commandBarPill), const Offset(50, 20));
+      await tester.tap(find.byKey(AerKeys.specialKeyBarExpandToggle));
       await tester.pumpAndSettle();
       expectNoOverflowErrors(tester);
     });

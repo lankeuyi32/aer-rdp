@@ -13,11 +13,21 @@ class ViewportController extends ChangeNotifier {
 
   static const double minZoom = 1.0;
   static const double maxZoom = 4.0;
+  static const double maxObstructionFraction = 0.78;
+  static const double keyboardClearanceMargin = 48.0;
+  static const double topKeepVisibleMargin = 72.0;
+
+  static double clampObstruction(double pixels, double viewportHeight) {
+    final double maxAllowable =
+        viewportHeight > 0 ? viewportHeight * maxObstructionFraction : 10000.0;
+    return pixels.clamp(0.0, maxAllowable).toDouble();
+  }
 
   int _remoteWidth;
   int _remoteHeight;
   Size _viewportSize = Size.zero;
   double _bottomObstruction = 0.0;
+  double _autoLiftObstruction = 0.0;
   double _zoom = 1.0;
   Offset _panOffset = Offset.zero;
   bool _stretchToFill;
@@ -28,6 +38,7 @@ class ViewportController extends ChangeNotifier {
   int get remoteHeight => _remoteHeight;
   Size get viewportSize => _viewportSize;
   double get bottomObstruction => _bottomObstruction;
+  double get autoLiftObstruction => _autoLiftObstruction;
   double get zoom => _zoom;
   Offset get panOffset => _panOffset;
   bool get stretchToFill => _stretchToFill;
@@ -63,51 +74,58 @@ class ViewportController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void setBottomObstruction(double pixels) {
+  void setBottomObstruction(double pixels, {double? autoLiftObstruction}) {
     updateLayoutMetrics(
       viewportSize: _viewportSize,
       bottomObstruction: pixels,
+      autoLiftObstruction: autoLiftObstruction,
     );
   }
 
   void updateLayoutMetrics({
     required Size viewportSize,
     required double bottomObstruction,
+    double? autoLiftObstruction,
   }) {
-    final double maxAllowable =
-        viewportSize.height > 0 ? viewportSize.height * 0.78 : 10000.0;
-    final double clampedObs = bottomObstruction.clamp(0.0, maxAllowable);
+    final double clampedObs =
+        clampObstruction(bottomObstruction, viewportSize.height);
+    final double clampedAutoLift = clampObstruction(
+      autoLiftObstruction ?? bottomObstruction,
+      viewportSize.height,
+    );
     final bool sizeChanged = _viewportSize != viewportSize;
     final double obsDelta = clampedObs - _bottomObstruction;
-    if (!sizeChanged && obsDelta.abs() < 0.25) return;
+    final double autoLiftDelta = clampedAutoLift - _autoLiftObstruction;
+    if (!sizeChanged && obsDelta.abs() < 0.25 && autoLiftDelta.abs() < 0.25) {
+      return;
+    }
 
-    final double prevObs = _bottomObstruction;
+    final double prevAutoLift = _autoLiftObstruction;
     _viewportSize = viewportSize;
     _bottomObstruction = clampedObs;
+    _autoLiftObstruction = clampedAutoLift;
 
-    if (!_viewportSize.isEmpty && clampedObs > prevObs) {
-      // Soft keyboard is opening/growing: automatically lift the canvas upward so the bottom half
-      // of the remote desktop (and active cursor/input field) rises above the keyboard + key bar,
-      // while never pushing an explicitly-focused upper-screen target off the top edge.
+    if (!_viewportSize.isEmpty &&
+        clampedAutoLift > prevAutoLift &&
+        _hasUserFocusTarget) {
+      // Soft keyboard is opening/growing: apply on-demand local avoidance only
+      // when the known focus/cursor target is covered by (or within
+      // keyboardClearanceMargin of) the keyboard, never pushing the cursor
+      // above topKeepVisibleMargin.
       final Rect base = computeFittedBaseRect();
       final double scaledH = base.height * _zoom;
-      final double unshiftedTop = base.center.dy - scaledH / 2.0;
-      final double unshiftedBottom = unshiftedTop + scaledH;
-      final double visibleBottom = _viewportSize.height - clampedObs;
-      final double totalOverlap = math.max(0.0, unshiftedBottom - visibleBottom);
-
-      double desiredUpwardShift = totalOverlap;
-      if (_hasUserFocusTarget) {
-        final double cursorUnshiftedY = unshiftedTop + _focusNormY * scaledH;
-        const double topKeepVisibleMargin = 72.0;
-        final double maxShiftBeforeHidingCursor =
-            math.max(0.0, cursorUnshiftedY - topKeepVisibleMargin);
-        desiredUpwardShift =
-            math.min(desiredUpwardShift, maxShiftBeforeHidingCursor);
-      }
-
-      if (-desiredUpwardShift < _panOffset.dy) {
-        _panOffset = Offset(_panOffset.dx, -desiredUpwardShift);
+      final double currentTop = base.center.dy - scaledH / 2.0 + _panOffset.dy;
+      final double cursorScreenY = currentTop + _focusNormY * scaledH;
+      final double safeBottom =
+          _viewportSize.height - clampedAutoLift - keyboardClearanceMargin;
+      if (cursorScreenY > safeBottom) {
+        final double neededShift = cursorScreenY - safeBottom;
+        final double maxShift =
+            math.max(0.0, cursorScreenY - topKeepVisibleMargin);
+        final double shift = math.min(neededShift, maxShift);
+        if (shift > 0.0) {
+          _panOffset = Offset(_panOffset.dx, _panOffset.dy - shift);
+        }
       }
     }
 

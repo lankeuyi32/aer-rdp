@@ -20,9 +20,13 @@ abstract final class AerKeys {
   static const shortcutEditorAddButton = ValueKey<String>('shortcut_editor_add');
   static const shortcutEditorAddDockButton =
       ValueKey<String>('shortcut_editor_add_dock');
+  static const shortcutEditorAddDockRow2Button =
+      ValueKey<String>('shortcut_editor_add_dock_row2');
   static const shortcutEditorSaveButton = ValueKey<String>('shortcut_editor_save');
   static const shortcutEditorCancelButton = ValueKey<String>('shortcut_editor_cancel');
   static const shortcutEditorResetButton = ValueKey<String>('shortcut_editor_reset');
+  static const shortcutEditorDockRowsToggle =
+      ValueKey<String>('shortcut_editor_dock_rows_toggle');
   static const shortcutItemDialog = ValueKey<String>('shortcut_item_dialog');
   static const shortcutItemLabel = ValueKey<String>('shortcut_item_label');
   static const shortcutItemMainKey = ValueKey<String>('shortcut_item_main_key');
