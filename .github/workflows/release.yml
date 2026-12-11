@@ -45,7 +45,7 @@ jobs:
           targets: aarch64-linux-android,x86_64-linux-android
 
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@cargo-ndk
+        run: cargo install cargo-ndk --locked
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
