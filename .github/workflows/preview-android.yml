@@ -62,7 +62,8 @@ jobs:
           keytool -genkeypair -storetype PKCS12 -keystore "$ANDROID_KEYSTORE_PATH" \
             -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" \
             -keyalg RSA -keysize 2048 -validity 365 -dname "CN=Aer RDP Preview"
-          flutter build apk --release --no-pub --target-platform android-arm64,android-x64
+          flutter build apk --release --target-platform android-arm64,android-x64
+          git diff --exit-code -- pubspec.lock
           version="$(awk '/^version:/ {print $2}' pubspec.yaml)"
           apk="aer-rdp-${version}-preview.apk"
           cp build/app/outputs/flutter-apk/app-release.apk "$apk"

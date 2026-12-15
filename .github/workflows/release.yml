@@ -103,7 +103,8 @@ jobs:
           trap 'rm -f -- "$ANDROID_KEYSTORE_PATH"' EXIT
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
           unset ANDROID_KEYSTORE_BASE64
-          flutter build apk --no-pub --release --target-platform android-arm64,android-x64
+          flutter build apk --release --target-platform android-arm64,android-x64
+          git diff --exit-code -- pubspec.lock
           cp build/app/outputs/flutter-apk/app-release.apk aer-rdp.apk
 
       - name: Verify APK signer
