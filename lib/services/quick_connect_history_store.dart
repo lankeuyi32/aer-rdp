@@ -217,6 +217,8 @@ class QuickConnectHistoryStore extends ChangeNotifier {
     String? credentialId,
     bool hasSavedPassword = false,
     DateTime? connectedAt,
+    Future<void> Function(QuickConnectEntry entry, List<String> evictedIds)?
+        beforeSave,
   }) async {
     final normalizedKey = '${host.trim().toLowerCase()}:$port';
     final existingIdx =
@@ -225,7 +227,7 @@ class QuickConnectHistoryStore extends ChangeNotifier {
 
     final QuickConnectEntry updated;
     if (existingIdx >= 0) {
-      final prev = _entries.removeAt(existingIdx);
+      final prev = _entries[existingIdx];
       updated = prev.copyWith(
         host: host.trim(),
         port: port,
@@ -249,14 +251,17 @@ class QuickConnectHistoryStore extends ChangeNotifier {
       );
     }
 
-    _entries.insert(0, updated);
-    final evictedIds = <String>[];
-    if (_entries.length > maxEntries) {
-      for (final evicted in _entries.sublist(maxEntries)) {
-        evictedIds.add(evicted.id);
-      }
-      _entries.removeRange(maxEntries, _entries.length);
+    final next = [..._entries];
+    if (existingIdx >= 0) next.removeAt(existingIdx);
+    next.insert(0, updated);
+    final evictedIds =
+        next.skip(maxEntries).map((entry) => entry.id).toList(growable: false);
+    if (beforeSave != null) {
+      await beforeSave(updated, evictedIds);
     }
+    _entries
+      ..clear()
+      ..addAll(next.take(maxEntries));
 
     notifyListeners();
     await _persist();

@@ -28,7 +28,7 @@ TIER_MINIMUMS: dict[int, int] = {
 }
 TOTAL_MINIMUM: int = 11 * EXPECTED_FEATURE_AREA_COUNT + 6  # 127
 
-# Canonical 31 Flutter UI Semantic ValueKeys (PROJECT.md § Interface Contracts (d))
+# Canonical Flutter UI Semantic ValueKeys
 CANONICAL_FLUTTER_KEYS: tuple[str, ...] = (
     # Connection Center (6)
     "connection_center_page",
@@ -62,6 +62,7 @@ CANONICAL_FLUTTER_KEYS: tuple[str, ...] = (
     "command_bar_disconnect",
     "command_bar_input_mode",
     "special_key_bar_keyboard_toggle",
+    "special_key_bar_expand_toggle",
     "command_bar_mute",
     "command_bar_zoom_reset",
     "special_key_bar",

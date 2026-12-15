@@ -30,6 +30,10 @@ class FlutterSecureStorageBackend implements SecretStorageBackend {
   }
 }
 
+class CredentialStorageException implements Exception {
+  const CredentialStorageException();
+}
+
 class CredentialVault {
   CredentialVault({
     SecretStorageBackend? backend,
@@ -43,25 +47,31 @@ class CredentialVault {
   static const String _vaultPrefix = 'aer_rdp_vault_';
   static const String _quickPrefix = 'aer_rdp_quick_';
   final SecretStorageBackend _backend;
-  bool _inMemoryOnly;
+  final bool _inMemoryOnly;
   final Map<String, String> _memory = <String, String>{};
 
   String _storageKey(String profileId) => '$_keyPrefix$profileId';
   String _vaultKey(String credentialId) => '$_vaultPrefix$credentialId';
   String _quickKey(String historyId) => '$_quickPrefix$historyId';
 
-  Future<void> _writeRaw(String key, String secret) async {
-    _memory[key] = secret;
-    if (_inMemoryOnly) return;
+  Future<T> _access<T>(Future<T> Function() operation) async {
     try {
-      await _backend.write(key: key, value: secret);
+      return await operation();
     } on MissingPluginException {
-      _inMemoryOnly = true;
+      throw const CredentialStorageException();
     } on UnimplementedError {
-      _inMemoryOnly = true;
+      throw const CredentialStorageException();
     } on PlatformException {
-      // Keep in-memory copy for current session if keystore is unavailable.
+      throw const CredentialStorageException();
     }
+  }
+
+  Future<void> _writeRaw(String key, String secret) async {
+    if (_inMemoryOnly) {
+      _memory[key] = secret;
+      return;
+    }
+    await _access(() => _backend.write(key: key, value: secret));
   }
 
   Future<String?> _readRaw(String key) async {
@@ -69,35 +79,18 @@ class CredentialVault {
       return _memory[key];
     }
     try {
-      final val = await _backend.read(key: key);
-      if (val != null) {
-        _memory[key] = val;
-        return val;
-      }
-      return _memory[key];
-    } on MissingPluginException {
-      _inMemoryOnly = true;
-      return _memory[key];
-    } on UnimplementedError {
-      _inMemoryOnly = true;
-      return _memory[key];
-    } on PlatformException {
-      return _memory[key];
+      return await _access(() => _backend.read(key: key));
+    } on CredentialStorageException {
+      return null;
     }
   }
 
   Future<void> _deleteRaw(String key) async {
-    _memory.remove(key);
-    if (_inMemoryOnly) return;
-    try {
-      await _backend.delete(key: key);
-    } on MissingPluginException {
-      _inMemoryOnly = true;
-    } on UnimplementedError {
-      _inMemoryOnly = true;
-    } on PlatformException {
-      // Memory entry already removed.
+    if (_inMemoryOnly) {
+      _memory.remove(key);
+      return;
     }
+    await _access(() => _backend.delete(key: key));
   }
 
   Future<void> savePassword(String profileId, String secret) =>

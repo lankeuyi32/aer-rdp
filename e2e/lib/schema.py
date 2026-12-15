@@ -127,6 +127,9 @@ def validate_profiles_payload(payload: Any) -> list[str]:
             if not _is_int(height) or not (1 <= height <= 16384):
                 errors.append(f"{prefix}.displayConfig.height: must be integer in [1, 16384], got {height!r}.")
             scale = display.get("scale")
+            multiplier = display.get("resolutionMultiplier", 1.0)
+            if not _is_number(multiplier) or not (0.5 <= multiplier <= 3.0):
+                errors.append(f"{prefix}.displayConfig.resolutionMultiplier: expected 0.5 to 3.")
             if not _is_number(scale) or not (0.25 <= float(scale) <= 8.0):
                 errors.append(f"{prefix}.displayConfig.scale: must be number in [0.25, 8.0], got {scale!r}.")
             if display.get("orientationLock") not in PROFILE_ORIENTATION_LOCKS:

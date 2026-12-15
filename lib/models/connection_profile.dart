@@ -139,11 +139,12 @@ class DisplayConfig {
     this.width = 1280,
     this.height = 720,
     this.scale = 1.0,
+    this.resolutionMultiplier = 1.0,
     this.orientationLock = OrientationLock.auto,
     this.targetFps = 60,
     this.bandwidthMode = BandwidthMode.balanced,
     this.maxBandwidthMbps = 15,
-    this.stretchToFill = true,
+    this.stretchToFill = false,
   });
 
   factory DisplayConfig.fromJson(Map<String, Object?> json) {
@@ -152,6 +153,7 @@ class DisplayConfig {
       width: json['width'] as int,
       height: json['height'] as int,
       scale: (json['scale'] as num).toDouble(),
+      resolutionMultiplier: (json['resolutionMultiplier'] as num?)?.toDouble() ?? 1.0,
       orientationLock: OrientationLock.fromJson(json['orientationLock'])!,
       targetFps: (json['targetFps'] as int?) ?? 60,
       bandwidthMode:
@@ -166,6 +168,9 @@ class DisplayConfig {
   final int width;
   final int height;
   final double scale;
+  final double resolutionMultiplier;
+  static bool validMultiplier(Object? value) =>
+      value is num && value.isFinite && value >= 0.5 && value <= 3;
   final OrientationLock orientationLock;
   final int targetFps;
   final BandwidthMode bandwidthMode;
@@ -190,6 +195,7 @@ class DisplayConfig {
     int? width,
     int? height,
     double? scale,
+    double? resolutionMultiplier,
     OrientationLock? orientationLock,
     int? targetFps,
     BandwidthMode? bandwidthMode,
@@ -201,6 +207,7 @@ class DisplayConfig {
       width: width ?? this.width,
       height: height ?? this.height,
       scale: scale ?? this.scale,
+      resolutionMultiplier: resolutionMultiplier ?? this.resolutionMultiplier,
       orientationLock: orientationLock ?? this.orientationLock,
       targetFps: targetFps ?? this.targetFps,
       bandwidthMode: bandwidthMode ?? this.bandwidthMode,
@@ -214,6 +221,7 @@ class DisplayConfig {
         'width': width,
         'height': height,
         'scale': scale,
+        'resolutionMultiplier': resolutionMultiplier,
         'orientationLock': orientationLock.jsonValue,
         'targetFps': targetFps,
         'bandwidthMode': bandwidthMode.jsonValue,
@@ -228,6 +236,7 @@ class DisplayConfig {
       other.width == width &&
       other.height == height &&
       other.scale == scale &&
+      other.resolutionMultiplier == resolutionMultiplier &&
       other.orientationLock == orientationLock &&
       other.targetFps == targetFps &&
       other.bandwidthMode == bandwidthMode &&
@@ -240,6 +249,7 @@ class DisplayConfig {
         width,
         height,
         scale,
+        resolutionMultiplier,
         orientationLock,
         targetFps,
         bandwidthMode,
@@ -266,7 +276,7 @@ class InputConfig {
   const InputConfig({
     this.defaultMode = InputMode.directTouch,
     this.swapButtons = false,
-    this.textInputMode = TextInputMode.scancode,
+    this.textInputMode = TextInputMode.unicode,
   });
 
   final InputMode defaultMode;

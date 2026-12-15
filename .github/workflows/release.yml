@@ -8,13 +8,37 @@ on:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check release version and build number
+        if: github.ref_type == 'tag'
+        run: python3 scripts/check-release-version.py "$GITHUB_REF_NAME"
+      - name: Check signing configuration
+        env:
+          CONFIGURED: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' && secrets.ANDROID_KEYSTORE_PASSWORD != '' && secrets.ANDROID_KEY_ALIAS != '' && secrets.ANDROID_KEY_PASSWORD != '' }}
+          FINGERPRINT: ${{ vars.ANDROID_SIGNING_SHA256 }}
+        run: |
+          if [[ "$CONFIGURED" != true || ! "${FINGERPRINT//:/}" =~ ^[[:xdigit:]]{64}$ ]]; then
+            echo "::error::Configure Android release signing secrets and ANDROID_SIGNING_SHA256 (see README)."
+            exit 1
+          fi
+
   build-android:
+    needs: validate
     name: Build Android Release APK (arm64-v8a & x86_64)
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -58,12 +82,40 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Build Android Release APK
+      - name: Build native libraries and test
         run: |
-          chmod +x scripts/build-android.sh scripts/build-rust-android.sh
-          ./scripts/build-android.sh --release
+          bash scripts/build-rust-android.sh --release
+          flutter pub get --enforce-lockfile
+          flutter analyze --no-pub
+          flutter test --no-pub
+
+      - name: Sign Android release APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          ANDROID_KEYSTORE_PATH="$(mktemp "$RUNNER_TEMP/aer-rdp.XXXXXXXX")"
+          export ANDROID_KEYSTORE_PATH
+          trap 'rm -f -- "$ANDROID_KEYSTORE_PATH"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
+          unset ANDROID_KEYSTORE_BASE64
+          flutter build apk --no-pub --release --target-platform android-arm64,android-x64
           cp build/app/outputs/flutter-apk/app-release.apk aer-rdp.apk
-          ls -lh aer-rdp.apk
+
+      - name: Verify APK signer
+        env:
+          FINGERPRINT: ${{ vars.ANDROID_SIGNING_SHA256 }}
+        run: |
+          set -euo pipefail
+          verifier="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)"
+          report="$("$verifier" verify --print-certs aer-rdp.apk)"
+          actual="$(awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print $NF}' <<< "$report")"
+          expected="${FINGERPRINT//:/}"
+          [[ "${actual,,}" == "${expected,,}" ]] || { echo "::error::Unexpected APK signer"; exit 1; }
 
       - name: Upload aer-rdp.apk artifact
         uses: actions/upload-artifact@v4
@@ -74,6 +126,7 @@ jobs:
           retention-days: 30
 
   build-ipa:
+    needs: validate
     name: Build Unsigned IPA (iPadOS / iOS arm64)
     runs-on: macos-15
     timeout-minutes: 35
@@ -113,7 +166,7 @@ jobs:
       - name: Install Dart & CocoaPods dependencies
         run: |
           flutter --version
-          flutter pub get
+          flutter pub get --enforce-lockfile
           flutter build ios --release --no-codesign --config-only
           (cd ios && pod install)
 
@@ -167,21 +220,14 @@ jobs:
           name: aer-rdp-ipad-ipa
           path: release-assets
 
-      - name: Create or update GitHub Release
+      - name: Create a new GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          ls -lh release-assets
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
-              release-assets/aer-rdp.apk \
-              release-assets/aer-rdp-ipad.ipa \
-              --clobber
-          else
-            gh release create "$TAG" \
-              release-assets/aer-rdp.apk \
-              release-assets/aer-rdp-ipad.ipa \
-              --title "$TAG" \
-              --generate-notes
-          fi
+          gh release create "$TAG" \
+            release-assets/aer-rdp.apk \
+            release-assets/aer-rdp-ipad.ipa \
+            --verify-tag \
+            --title "$TAG" \
+            --generate-notes

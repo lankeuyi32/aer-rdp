@@ -8,6 +8,7 @@ import '../../services/credential_vault.dart';
 import '../../services/saved_credential_store.dart';
 import '../aer_keys.dart';
 import '../common/adaptive_dialog.dart';
+import '../session/session_resolution.dart';
 import 'credential_vault_dialog.dart';
 
 class ProfileFormResult {
@@ -26,12 +27,14 @@ class ProfileFormDialog extends StatefulWidget {
   const ProfileFormDialog({
     super.key,
     this.existing,
+    this.dockRows = 1,
     this.credentialVault,
     this.certTrustStore,
     this.savedCredentialStore,
   });
 
   final ConnectionProfile? existing;
+  final int dockRows;
   final CredentialVault? credentialVault;
   final CertTrustStore? certTrustStore;
   final SavedCredentialStore? savedCredentialStore;
@@ -50,6 +53,7 @@ class _ProfileFormDialogState extends State<ProfileFormDialog> {
   late final TextEditingController _widthCtrl;
   late final TextEditingController _heightCtrl;
   late final TextEditingController _scaleCtrl;
+  late final TextEditingController _multiplierCtrl;
   late final TextEditingController _customFpsCtrl;
   late final TextEditingController _bandwidthMbpsCtrl;
 
@@ -77,6 +81,9 @@ class _ProfileFormDialogState extends State<ProfileFormDialog> {
   void initState() {
     super.initState();
     final existing = widget.existing;
+    final display = existing?.displayConfig ?? const DisplayConfig();
+    final input = existing?.inputConfig ?? const InputConfig();
+    _multiplierCtrl = TextEditingController(text: '${display.resolutionMultiplier}');
     _nameCtrl = TextEditingController(text: existing?.name ?? '');
     _hostCtrl = TextEditingController(text: existing?.host ?? '');
     _portCtrl = TextEditingController(text: '${existing?.port ?? 3389}');
@@ -102,16 +109,13 @@ class _ProfileFormDialogState extends State<ProfileFormDialog> {
 
     _securityMode = existing?.securityMode ?? SecurityMode.auto;
     _audioMode = existing?.audioConfig.mode ?? AudioMode.local;
-    _inputMode = existing?.inputConfig.defaultMode ?? InputMode.directTouch;
-    _displayMode = existing?.displayConfig.mode ?? DisplayMode.matchDevice;
-    _stretchToFill = existing?.displayConfig.stretchToFill ?? true;
-    _orientationLock =
-        existing?.displayConfig.orientationLock ?? OrientationLock.auto;
-    _bandwidthMode =
-        existing?.displayConfig.bandwidthMode ?? BandwidthMode.balanced;
-    _textInputMode =
-        existing?.inputConfig.textInputMode ?? TextInputMode.scancode;
-    _swapButtons = existing?.inputConfig.swapButtons ?? false;
+    _inputMode = input.defaultMode;
+    _displayMode = display.mode;
+    _stretchToFill = display.stretchToFill;
+    _orientationLock = display.orientationLock;
+    _bandwidthMode = display.bandwidthMode;
+    _textInputMode = input.textInputMode;
+    _swapButtons = input.swapButtons;
     _selectedCredentialId = existing?.credentialId;
 
     widget.savedCredentialStore?.addListener(_onVaultStoreChanged);
@@ -164,6 +168,7 @@ class _ProfileFormDialogState extends State<ProfileFormDialog> {
     _widthCtrl.dispose();
     _heightCtrl.dispose();
     _scaleCtrl.dispose();
+    _multiplierCtrl.dispose();
     _customFpsCtrl.dispose();
     _bandwidthMbpsCtrl.dispose();
     super.dispose();
@@ -227,6 +232,10 @@ class _ProfileFormDialogState extends State<ProfileFormDialog> {
     int width = widget.existing?.displayConfig.width ?? 1280;
     int height = widget.existing?.displayConfig.height ?? 720;
     double scale = widget.existing?.displayConfig.scale ?? 1.0;
+    if (_displayMode == DisplayMode.matchDevice && _multiplier == null) {
+      setState(() => _errorMessage = '分辨率倍率请填 0.5 到 3 之间的数字');
+      return;
+    }
 
     if (_displayMode == DisplayMode.custom) {
       final parsedW = ProfileValidator.parseValidDimension(_widthCtrl.text);
@@ -306,6 +315,8 @@ class _ProfileFormDialogState extends State<ProfileFormDialog> {
         width: width,
         height: height,
         scale: scale,
+        resolutionMultiplier: _multiplier ??
+            widget.existing?.displayConfig.resolutionMultiplier ?? 1.0,
         orientationLock: _orientationLock,
         targetFps: targetFps,
         bandwidthMode: _bandwidthMode,
@@ -343,7 +354,7 @@ class _ProfileFormDialogState extends State<ProfileFormDialog> {
       };
 
   static String _zhDisplay(DisplayMode m) => switch (m) {
-        DisplayMode.matchDevice => '自适应全屏',
+        DisplayMode.matchDevice => '自动适配',
         DisplayMode.custom => '自定义分辨率',
       };
 
@@ -457,8 +468,68 @@ class _ProfileFormDialogState extends State<ProfileFormDialog> {
     );
   }
 
-  /// Strictly equal-width grid selector where every cell shares the exact same
-  /// `cs.surface` / `cs.primaryContainer` palette and 10px radius as inputs.
+  double? get _multiplier {
+    final value = double.tryParse(_multiplierCtrl.text.trim().replaceAll(',', '.'));
+    return DisplayConfig.validMultiplier(value) ? value : null;
+  }
+
+  Widget _buildResolutionPicker(ThemeData theme, ColorScheme cs) {
+    final multiplier = _multiplier;
+    final resolution = multiplier == null
+        ? null
+        : resolutionForView(
+            View.of(context),
+            DisplayConfig(
+              orientationLock: _orientationLock,
+              resolutionMultiplier: multiplier,
+            ),
+            widget.dockRows,
+          );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildAlignedOptionGrid<double>(
+          cs: cs,
+          theme: theme,
+          label: '分辨率倍率',
+          values: const [1, 1.5, 2, 3],
+          selected: multiplier ?? 0,
+          columns: 4,
+          labelOf: (value) => '${value == 1.5 ? value : value.toInt()}×',
+          onChanged: (value) {
+            FocusScope.of(context).unfocus();
+            setState(() {
+              _multiplierCtrl.text = '$value';
+              _errorMessage = null;
+            });
+          },
+        ),
+        const SizedBox(height: 10),
+        TextField(
+          key: const ValueKey('resolution_multiplier'),
+          controller: _multiplierCtrl,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          decoration: _uniformInputDecoration(cs, label: '自定倍率（0.5～3）'),
+          onChanged: (_) => setState(() => _errorMessage = null),
+        ),
+        const SizedBox(height: 6),
+        Text(
+          resolution == null
+              ? '请输入 0.5 到 3 之间的数字'
+              : '预计桌面 ${resolution.width} × ${resolution.height}'
+                  '${resolution.limited ? '（已按 8192 像素上限等比缩小）' : ''}',
+          style: theme.textTheme.labelLarge?.copyWith(
+            color: resolution == null ? cs.error : cs.primary,
+          ),
+        ),
+        Text(
+          '已扣除${widget.dockRows == 2 ? '双' : '单'}排快捷栏和底部安全区。倍率越高，窗口越小，流量和解码负担越大。',
+          style: theme.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+        ),
+      ],
+    );
+  }
+
   Widget _buildAlignedOptionGrid<T>({
     Key? fieldKey,
     required ColorScheme cs,
@@ -860,7 +931,10 @@ class _ProfileFormDialogState extends State<ProfileFormDialog> {
                     labelOf: _zhDisplay,
                     onChanged: (v) => setState(() => _displayMode = v),
                   ),
-                  if (_displayMode == DisplayMode.custom) ...[
+                  if (_displayMode == DisplayMode.matchDevice) ...[
+                    const SizedBox(height: 10),
+                    _buildResolutionPicker(theme, cs),
+                  ] else ...[
                     const SizedBox(height: 8),
                     if (ultraNarrow) ...[
                       Row(

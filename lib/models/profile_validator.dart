@@ -259,6 +259,10 @@ abstract final class ProfileValidator {
             '$prefix.displayConfig.scale: must be number in [0.25, 8.0], got $s.',
           );
         }
+        if (rawDisplay.containsKey('resolutionMultiplier') &&
+            !DisplayConfig.validMultiplier(rawDisplay['resolutionMultiplier'])) {
+          errors.add('$prefix.displayConfig.resolutionMultiplier: expected 0.5 to 3.');
+        }
         final OrientationLock? oLock =
             OrientationLock.fromJson(rawDisplay['orientationLock']);
         if (oLock == null) {

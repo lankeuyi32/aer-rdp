@@ -6,7 +6,7 @@ if [ -f "$HOME/.aer-rdp-env.sh" ]; then
 fi
 
 MODE="${1:-}"
-ARGS=(-t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build -p rdp-ffi)
+ARGS=(-t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build --locked -p rdp-ffi)
 case "$MODE" in
   --release)
     ARGS+=(--release)

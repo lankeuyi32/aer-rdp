@@ -1,6 +1,13 @@
 # Local environment / secrets
-.env.local
-scripts/.env.local
+.env
+.env.*
+!.env.local.example
+*.p8
+*.p12
+*.pfx
+*.mobileprovision
+*.jks.base64
+*.keystore.base64
 *.pem
 *.key
 *.jks

@@ -108,16 +108,27 @@ class _QuickConnectDialogState extends State<QuickConnectDialog> {
   }
 
   Future<void> _removeHistoryEntry(QuickConnectEntry entry) async {
-    await widget.historyStore?.removeById(entry.id);
-    await widget.credentialVault?.deleteQuickConnectPassword(entry.id);
+    await _removeHistory([entry]);
   }
 
-  Future<void> _clearAllHistory() async {
-    final ids = await widget.historyStore?.clearAll() ?? const <String>[];
+  Future<void> _clearAllHistory() =>
+      _removeHistory(widget.historyStore?.entries ?? const []);
+
+  Future<void> _removeHistory(List<QuickConnectEntry> entries) async {
+    final store = widget.historyStore;
     final vault = widget.credentialVault;
-    if (vault != null) {
-      for (final id in ids) {
-        await vault.deleteQuickConnectPassword(id);
+    setState(() => _errorMessage = null);
+    try {
+      for (final entry in entries) {
+        if (entry.hasSavedPassword) {
+          if (vault == null) throw const CredentialStorageException();
+          await vault.deleteQuickConnectPassword(entry.id);
+        }
+        await store?.removeById(entry.id);
+      }
+    } on CredentialStorageException {
+      if (mounted) {
+        setState(() => _errorMessage = '密码删除失败，已保留相关记录，请重试。');
       }
     }
   }

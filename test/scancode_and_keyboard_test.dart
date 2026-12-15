@@ -176,6 +176,28 @@ void main() {
       );
     });
 
+    testWidgets('Unicode input preserves Ctrl+C and resumes direct text', (tester) async {
+      final controller = await pumpSessionWithTextMode(tester, TextInputMode.unicode);
+      await tester.tap(find.text('Ctrl'));
+      await tester.pumpAndSettle();
+      tester.testTextInput.enterText('c');
+      await tester.pumpAndSettle();
+      expect(
+        controller.recordedInputs
+            .where((event) => event.kind == 'scancode')
+            .map((event) => (event.code, event.down)),
+        [(0x1D, true), (0x2E, true), (0x2E, false), (0x1D, false)],
+      );
+      tester.testTextInput.enterText('ca');
+      await tester.pump();
+      expect(
+        controller.recordedInputs
+            .where((event) => event.kind == 'unicode' && event.down)
+            .map((event) => event.codeUnit),
+        [97],
+      );
+    });
+
     testWidgets(
         'TextInputMode.scancode emits scancodes for ASCII and falls back to sendUnicode for CJK/emoji',
         (WidgetTester tester) async {

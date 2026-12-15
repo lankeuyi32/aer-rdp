@@ -144,20 +144,14 @@ class _ConnectionCenterPageState extends State<ConnectionCenterPage> {
     final res = await showDialog<ProfileFormResult>(
       context: context,
       builder: (_) => ProfileFormDialog(
+        dockRows: (widget.shortcutStore ?? _fallbackShortcutStore).layout.dockRows,
         credentialVault: widget.credentialVault,
         certTrustStore: widget.certTrustStore,
         savedCredentialStore: _credStore,
       ),
     );
-    if (res == null) return;
-    await widget.profileStore.upsert(res.profile);
-    if (res.profile.credentialId != null) {
-      await widget.credentialVault.deletePassword(res.profile.id);
-    } else if (res.password.isNotEmpty) {
-      await widget.credentialVault.savePassword(res.profile.id, res.password);
-    } else if (!res.preserveSavedPassword) {
-      await widget.credentialVault.deletePassword(res.profile.id);
-    }
+    if (res == null || !mounted) return;
+    if (!await _saveProfile(res)) return;
     if (mounted) {
       setState(() => _selectedProfileId = res.profile.id);
     }
@@ -167,26 +161,54 @@ class _ConnectionCenterPageState extends State<ConnectionCenterPage> {
     final res = await showDialog<ProfileFormResult>(
       context: context,
       builder: (_) => ProfileFormDialog(
+        dockRows: (widget.shortcutStore ?? _fallbackShortcutStore).layout.dockRows,
         existing: profile,
         credentialVault: widget.credentialVault,
         certTrustStore: widget.certTrustStore,
         savedCredentialStore: _credStore,
       ),
     );
-    if (res == null) return;
-    await widget.profileStore.upsert(res.profile);
-    if (res.profile.credentialId != null) {
-      await widget.credentialVault.deletePassword(res.profile.id);
-    } else if (res.password.isNotEmpty) {
-      await widget.credentialVault.savePassword(res.profile.id, res.password);
-    } else if (!res.preserveSavedPassword) {
-      await widget.credentialVault.deletePassword(res.profile.id);
+    if (res == null || !mounted) return;
+    await _saveProfile(res, existing: profile);
+  }
+
+  void _showStorageError() {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('凭据更新失败，请检查系统安全存储后重试。')),
+    );
+  }
+
+  Future<bool> _saveProfile(
+    ProfileFormResult res, {
+    ConnectionProfile? existing,
+  }) async {
+    final store = widget.profileStore;
+    final vault = widget.credentialVault;
+    try {
+      if (res.profile.credentialId == null && res.password.isNotEmpty) {
+        await vault.savePassword(res.profile.id, res.password);
+      } else if (existing != null &&
+          (res.profile.credentialId != null || !res.preserveSavedPassword)) {
+        await vault.deletePassword(res.profile.id);
+      }
+    } on CredentialStorageException {
+      _showStorageError();
+      return false;
     }
+    await store.upsert(res.profile);
+    return true;
   }
 
   Future<void> _deleteProfile(ConnectionProfile profile) async {
-    await widget.profileStore.delete(profile.id);
-    await widget.credentialVault.deletePassword(profile.id);
+    final store = widget.profileStore;
+    try {
+      await widget.credentialVault.deletePassword(profile.id);
+    } on CredentialStorageException {
+      _showStorageError();
+      return;
+    }
+    await store.delete(profile.id);
     if (!mounted) return;
     setState(() {
       if (_selectedProfileId == profile.id) {
@@ -207,29 +229,38 @@ class _ConnectionCenterPageState extends State<ConnectionCenterPage> {
         credentialVault: widget.credentialVault,
       ),
     );
-    if (res == null) return;
+    if (res == null || !mounted) return;
 
     final bool shouldSaveInlinePw = res.profile.credentialId == null &&
         res.rememberPassword &&
         res.password.isNotEmpty;
-    final (savedEntry, evictedIds) = await _historyStore.recordConnection(
-      host: res.profile.host,
-      port: res.profile.port,
-      username: res.profile.username,
-      domain: res.profile.domain,
-      credentialId: res.profile.credentialId,
-      hasSavedPassword: shouldSaveInlinePw,
-    );
-    if (shouldSaveInlinePw) {
-      await widget.credentialVault.saveQuickConnectPassword(
-        savedEntry.id,
-        res.password,
+    final vault = widget.credentialVault;
+    final savedIds = _historyStore.entries
+        .where((entry) => entry.hasSavedPassword)
+        .map((entry) => entry.id)
+        .toSet();
+    try {
+      await _historyStore.recordConnection(
+        host: res.profile.host,
+        port: res.profile.port,
+        username: res.profile.username,
+        domain: res.profile.domain,
+        credentialId: res.profile.credentialId,
+        hasSavedPassword: shouldSaveInlinePw,
+        beforeSave: (entry, evictedIds) async {
+          for (final id in evictedIds.where(savedIds.contains)) {
+            await vault.deleteQuickConnectPassword(id);
+          }
+          if (shouldSaveInlinePw) {
+            await vault.saveQuickConnectPassword(entry.id, res.password);
+          } else if (savedIds.contains(entry.id)) {
+            await vault.deleteQuickConnectPassword(entry.id);
+          }
+        },
       );
-    } else {
-      await widget.credentialVault.deleteQuickConnectPassword(savedEntry.id);
-    }
-    for (final evictedId in evictedIds) {
-      await widget.credentialVault.deleteQuickConnectPassword(evictedId);
+    } on CredentialStorageException {
+      _showStorageError();
+      return;
     }
 
     if (!mounted) return;
@@ -478,7 +509,7 @@ class _ConnectionCenterPageState extends State<ConnectionCenterPage> {
     final String displaySummary =
         selected.displayConfig.mode == DisplayMode.custom
             ? '${selected.displayConfig.mode.label} (${selected.displayConfig.width}x${selected.displayConfig.height} @ ${selected.displayConfig.scale}x)'
-            : '${selected.displayConfig.mode.label} (${selected.displayConfig.scale}x)';
+            : '自动适配 (${selected.displayConfig.resolutionMultiplier}×)';
     return SingleChildScrollView(
       padding: const EdgeInsets.all(24),
       child: Column(

@@ -1,0 +1,83 @@
+name: Android preview APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['preview/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-preview-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Prepare Android build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm
+          ndk=27.3.13750724
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk" "platforms;android-36"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --locked
+      - name: Test and build native libraries
+        run: |
+          flutter pub get --enforce-lockfile
+          flutter analyze --no-pub
+          flutter test --no-pub
+          bash scripts/build-rust-android.sh --release
+      - name: Sign an isolated preview and verify its package ID
+        env:
+          AER_RDP_PREVIEW: 'true'
+          ANDROID_KEY_ALIAS: preview
+        run: |
+          set -euo pipefail
+          signing_dir="$(mktemp -d)"
+          export ANDROID_KEYSTORE_PATH="$signing_dir/preview.p12"
+          trap 'rm -f -- "$ANDROID_KEYSTORE_PATH"' EXIT
+          ANDROID_KEYSTORE_PASSWORD="$(openssl rand -hex 32)"
+          echo "::add-mask::$ANDROID_KEYSTORE_PASSWORD"
+          export ANDROID_KEYSTORE_PASSWORD
+          export ANDROID_KEY_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
+          keytool -genkeypair -storetype PKCS12 -keystore "$ANDROID_KEYSTORE_PATH" \
+            -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" \
+            -keyalg RSA -keysize 2048 -validity 365 -dname "CN=Aer RDP Preview"
+          flutter build apk --release --no-pub --target-platform android-arm64,android-x64
+          version="$(awk '/^version:/ {print $2}' pubspec.yaml)"
+          apk="aer-rdp-${version}-preview.apk"
+          cp build/app/outputs/flutter-apk/app-release.apk "$apk"
+          tools="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)"
+          "$tools" verify "$apk"
+          badging="$("$(dirname "$tools")/aapt" dump badging "$apk")"
+          grep -Fq "package: name='dev.aer.rdp.preview'" <<< "$badging"
+          grep -Fq "versionName='${version%+*}'" <<< "$badging"
+          grep -Fq "versionCode='${version##*+}'" <<< "$badging"
+          sha256sum "$apk" > "$apk.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aer-rdp-android-preview
+          path: |
+            aer-rdp-*-preview.apk
+            aer-rdp-*-preview.apk.sha256
+          if-no-files-found: error
+          retention-days: 7

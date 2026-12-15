@@ -780,7 +780,8 @@ class _SessionPageState extends State<SessionPage>
 
     if (addedRunes.isNotEmpty) {
       final bool useScancode =
-          widget.profile.inputConfig.textInputMode == TextInputMode.scancode;
+          widget.profile.inputConfig.textInputMode == TextInputMode.scancode ||
+          _stickyModifiers.isNotEmpty;
       if (useScancode) {
         final bool shiftSticky =
             _stickyModifiers.contains(StickyModifier.shift);

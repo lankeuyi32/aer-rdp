@@ -24,6 +24,7 @@ import 'ui/connections/connection_center_page.dart';
 import 'ui/session/auth_prompt_dialog.dart';
 import 'ui/session/cert_trust_dialog.dart';
 import 'ui/session/session_page.dart';
+import 'ui/session/session_resolution.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -274,10 +275,6 @@ class _AerRdpAppState extends State<AerRdpApp> with WidgetsBindingObserver {
     final generation = ++_connectionGeneration;
     _androidReconnect = null;
     _reconnecting = isReconnect;
-    final Size? viewPhysical = View.maybeOf(context)?.physicalSize;
-    final Size mediaSize = MediaQuery.maybeSizeOf(context) ?? Size.zero;
-    final double dpr = MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0;
-
     await _cancelPendingHandshake();
     // A retry uses the credentials that were accepted by the original session.
     var credentials = isReconnect
@@ -294,51 +291,13 @@ class _AerRdpAppState extends State<AerRdpApp> with WidgetsBindingObserver {
       profile.port,
     );
 
-    final int effW;
-    final int effH;
-    if (profile.displayConfig.mode == DisplayMode.custom) {
-      effW = profile.displayConfig.width;
-      effH = profile.displayConfig.height;
-    } else {
-      int rawW = (viewPhysical != null && viewPhysical.width > 0)
-          ? viewPhysical.width.round()
-          : (mediaSize.width * dpr).round();
-      int rawH = (viewPhysical != null && viewPhysical.height > 0)
-          ? viewPhysical.height.round()
-          : (mediaSize.height * dpr).round();
-      if (rawW <= 0 || rawH <= 0) {
-        effW = 1280;
-        effH = 720;
-      } else {
-        if (profile.displayConfig.orientationLock == OrientationLock.landscape &&
-            rawW < rawH) {
-          final int tmp = rawW;
-          rawW = rawH;
-          rawH = tmp;
-        } else if (profile.displayConfig.orientationLock ==
-                OrientationLock.portrait &&
-            rawW > rawH) {
-          final int tmp = rawW;
-          rawW = rawH;
-          rawH = tmp;
-        }
-        final int maxShortEdge =
-            switch (profile.displayConfig.effectiveProtocolBandwidth) {
-          BandwidthMode.highQuality => 1080,
-          BandwidthMode.balanced => 900,
-          BandwidthMode.lowBandwidth => 720,
-          BandwidthMode.custom => 900,
-        };
-        final int shortEdge = rawW < rawH ? rawW : rawH;
-        if (shortEdge > maxShortEdge) {
-          final double scaleDown = maxShortEdge / shortEdge;
-          rawW = (rawW * scaleDown).round();
-          rawH = (rawH * scaleDown).round();
-        }
-        effW = rawW.clamp(200, 8192) & ~3;
-        effH = rawH.clamp(200, 8192) & ~3;
-      }
-    }
+    final resolution = resolutionForView(
+      View.of(context),
+      profile.displayConfig,
+      _shortcutStore.layout.dockRows,
+    );
+    final effW = resolution.width;
+    final effH = resolution.height;
     final int effScale = (profile.displayConfig.scale * 100).round();
     final BandwidthMode effBw =
         profile.displayConfig.effectiveProtocolBandwidth;

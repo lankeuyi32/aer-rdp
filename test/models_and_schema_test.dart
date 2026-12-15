@@ -194,6 +194,8 @@ void main() {
       expect(legacyProfile.displayConfig.bandwidthMode, BandwidthMode.balanced);
       expect(legacyProfile.displayConfig.maxBandwidthMbps, 15);
       expect(legacyProfile.displayConfig.stretchToFill, isTrue);
+      expect(legacyProfile.displayConfig.resolutionMultiplier, 1.0);
+      expect(legacyProfile.inputConfig.textInputMode, TextInputMode.scancode);
 
       final customProfile = legacyProfile.copyWith(
         displayConfig: legacyProfile.displayConfig.copyWith(

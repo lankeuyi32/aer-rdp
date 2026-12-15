@@ -1,4 +1,4 @@
-"""SELF-08: Verify all 31 Flutter ValueKeys, CLI flags/actions, HTTP endpoints, and Dart import hygiene."""
+"""SELF-08: Verify Flutter ValueKeys, CLI flags/actions, HTTP endpoints, and Dart import hygiene."""
 
 from __future__ import annotations
 
@@ -18,8 +18,8 @@ import inspect
 
 
 class TestSelf08ContractAlignment(unittest.TestCase):
-    def test_SELF_08_all_31_canonical_flutter_keys_covered_and_hygienic(self) -> None:
-        self.assertEqual(len(CANONICAL_FLUTTER_KEYS), 31)
+    def test_SELF_08_all_canonical_flutter_keys_covered_and_hygienic(self) -> None:
+        self.assertEqual(len(CANONICAL_FLUTTER_KEYS), 32)
         audit = audit_integration_test_sources()
         self.assertEqual(audit["forbidden_imports"], [], f"Forbidden Dart imports: {audit['forbidden_imports']}")
         self.assertEqual(audit["unexpected_imports"], [], f"Unexpected Dart imports: {audit['unexpected_imports']}")

@@ -6,7 +6,7 @@ if [ -f "$HOME/.aer-rdp-env.sh" ]; then
 fi
 
 echo "=== [1/5] cargo test --workspace ==="
-cargo test --workspace
+cargo test --locked --workspace
 
 echo "=== [2/5] iOS target readiness & static config check ==="
 INSTALLED_TARGETS="$(rustup target list --installed)"
@@ -21,7 +21,7 @@ else
 fi
 
 echo "=== [3/5] cargo ndk (arm64-v8a, x86_64) -p rdp-ffi ==="
-./scripts/build-rust-android.sh
+bash scripts/build-rust-android.sh
 
 echo "=== [4/5] flutter pub get && analyze && test && build apk --debug ==="
 flutter pub get

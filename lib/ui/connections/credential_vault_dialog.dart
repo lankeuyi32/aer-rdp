@@ -29,6 +29,7 @@ class CredentialVaultDialog extends StatefulWidget {
 class _CredentialVaultDialogState extends State<CredentialVaultDialog> {
   CredentialKind? _filterKind; // null == all
   final Map<String, String> _revealedSecrets = <String, String>{};
+  String? _storageError;
 
   @override
   void initState() {
@@ -63,10 +64,16 @@ class _CredentialVaultDialogState extends State<CredentialVaultDialog> {
         initialSecret: initialSecret,
       ),
     );
-    if (res == null) return;
-
-    await widget.savedCredentialStore.upsert(res.item);
-    await widget.credentialVault.saveVaultSecret(res.item.id, res.secret);
+    if (res == null || !mounted) return;
+    final store = widget.savedCredentialStore;
+    setState(() => _storageError = null);
+    try {
+      await widget.credentialVault.saveVaultSecret(res.item.id, res.secret);
+    } on CredentialStorageException {
+      if (mounted) setState(() => _storageError = '凭据保存失败，请检查系统安全存储后重试。');
+      return;
+    }
+    await store.upsert(res.item);
     if (mounted && _revealedSecrets.containsKey(res.item.id)) {
       setState(() {
         _revealedSecrets[res.item.id] = res.secret;
@@ -110,10 +117,18 @@ class _CredentialVaultDialogState extends State<CredentialVaultDialog> {
   }
 
   Future<void> _deleteItem(SavedCredential item) async {
-    await widget.savedCredentialStore.delete(item.id);
-    await widget.credentialVault.deleteVaultSecret(item.id);
+    final store = widget.savedCredentialStore;
+    final onDeleted = widget.onCredentialDeleted;
+    setState(() => _storageError = null);
+    try {
+      await widget.credentialVault.deleteVaultSecret(item.id);
+    } on CredentialStorageException {
+      if (mounted) setState(() => _storageError = '凭据删除失败，请检查系统安全存储后重试。');
+      return;
+    }
     _revealedSecrets.remove(item.id);
-    widget.onCredentialDeleted?.call(item.id);
+    await store.delete(item.id);
+    onDeleted?.call(item.id);
   }
 
   @override
@@ -151,6 +166,8 @@ class _CredentialVaultDialogState extends State<CredentialVaultDialog> {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          if (_storageError != null)
+            Text(_storageError!, style: TextStyle(color: cs.error)),
           Wrap(
             spacing: 6,
             runSpacing: 6,

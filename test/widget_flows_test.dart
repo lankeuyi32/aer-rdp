@@ -860,6 +860,7 @@ void main() {
         authMode: AuthMode.saved,
         displayConfig: DisplayConfig(
           mode: DisplayMode.matchDevice,
+          resolutionMultiplier: 2,
           orientationLock: OrientationLock.landscape,
         ),
       ),
@@ -885,6 +886,13 @@ void main() {
     expect(client.lastRequest!.effectiveHeight % 4, 0);
     expect(client.lastRequest!.effectiveWidth, inInclusiveRange(200, 8192));
     expect(client.lastRequest!.effectiveHeight, inInclusiveRange(200, 8192));
+    final screen = tester.view.physicalSize;
+    final dock = SpecialKeyBar.dockHeightForRows(ShortcutLayout.defaults().dockRows);
+    final usable = screen.shortestSide -
+        dock * tester.view.devicePixelRatio - tester.view.viewPadding.bottom;
+    expect(client.lastRequest!.effectiveWidth, (screen.longestSide * 2).round() & ~3);
+    expect(client.lastRequest!.effectiveHeight, (usable * 2).round() & ~3);
+    expect(client.lastRequest!.effectiveScaleFactor, 100);
 
     client.controller.emit(
       SessionStateChangedEvent(
@@ -988,25 +996,41 @@ void main() {
     final save = find.byKey(AerKeys.profileFormSave);
     await tester.tap(open);
     await tester.pumpAndSettle();
-    expect(tester.widget<SwitchListTile>(fillToggle).value, isTrue);
+    expect(tester.widget<SwitchListTile>(fillToggle).value, isFalse);
 
     await tester.enterText(find.byKey(AerKeys.profileFormHost), '10.0.0.88');
-    await tester.ensureVisible(fillToggle);
-    await tester.tap(fillToggle);
+    final multiplier = find.byKey(const ValueKey('resolution_multiplier'));
+    expect(tester.widget<TextField>(multiplier).controller!.text, '1.0');
+    await tester.ensureVisible(find.text('3×'));
+    await tester.tap(find.text('3×'));
     await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(multiplier).controller!.text, '3.0');
+    await tester.enterText(multiplier, '4');
     await tester.tap(save);
     await tester.pumpAndSettle();
-    expect(savedProfile?.displayConfig.stretchToFill, isFalse);
-
-    await tester.tap(open);
+    expect(savedProfile, isNull);
+    await tester.enterText(multiplier, '1.75');
     await tester.pumpAndSettle();
-    expect(tester.widget<SwitchListTile>(fillToggle).value, isFalse);
+    expect(find.textContaining('预计桌面'), findsOneWidget);
     await tester.ensureVisible(fillToggle);
     await tester.tap(fillToggle);
     await tester.pumpAndSettle();
     await tester.tap(save);
     await tester.pumpAndSettle();
     expect(savedProfile?.displayConfig.stretchToFill, isTrue);
+    expect(savedProfile?.displayConfig.resolutionMultiplier, 1.75);
+    expect(savedProfile?.inputConfig.textInputMode, TextInputMode.unicode);
+
+    await tester.tap(open);
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(fillToggle).value, isTrue);
+    expect(tester.widget<TextField>(multiplier).controller!.text, '1.75');
+    await tester.ensureVisible(fillToggle);
+    await tester.tap(fillToggle);
+    await tester.pumpAndSettle();
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(savedProfile?.displayConfig.stretchToFill, isFalse);
   });
 
   testWidgets(
@@ -1038,7 +1062,11 @@ void main() {
     await tester.pumpAndSettle();
 
     await tester.enterText(find.byKey(AerKeys.profileFormHost), '10.0.0.88');
-    await tester.ensureVisible(find.text('120 FPS'));
+    await tester.pumpAndSettle();
+    await Scrollable.ensureVisible(
+      tester.element(find.text('120 FPS')),
+      alignment: 0.5,
+    );
     await tester.pumpAndSettle();
     await tester.tap(find.text('120 FPS'));
     await tester.pumpAndSettle();
