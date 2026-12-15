@@ -1,4 +1,5 @@
 import 'package:aer_rdp/models/shortcut_config.dart';
+import 'package:aer_rdp/models/shortcut_presets.dart';
 import 'package:aer_rdp/services/scancode_mapper.dart';
 import 'package:aer_rdp/services/shortcut_store.dart';
 import 'package:aer_rdp/ui/aer_keys.dart';
@@ -8,6 +9,24 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 void main() {
+  testWidgets('choosing a template only changes the dock after saving', (tester) async {
+    final store = await _openEditor(tester);
+    final original = store.layout;
+    await _tap(tester, find.text('模板'));
+    await _tap(tester, find.byKey(const ValueKey(ShortcutPreset.officeDouble)));
+    expect(store.layout, same(original));
+    expect(find.text('复制'), findsOneWidget);
+    await _tap(tester, find.byKey(AerKeys.shortcutEditorCancelButton));
+    expect(store.layout, same(original));
+    await _tap(tester, find.text('Open'));
+    await _tap(tester, find.text('模板'));
+    await _tap(tester, find.byKey(const ValueKey(ShortcutPreset.terminalDouble)));
+    await _tap(tester, find.byKey(AerKeys.shortcutEditorSaveButton));
+    expect(store.layout.dockRows, 2);
+    expect(store.layout.trayItems, original.trayItems);
+    expect(store.layout.dockItemsForRow(1).first.label, '中断');
+  });
+
   testWidgets(
     'Preview lays out the tray above editable dock keycaps including sticky modifiers',
     (tester) async {

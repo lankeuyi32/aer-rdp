@@ -1005,6 +1005,14 @@ void main() {
     await tester.tap(find.text('3×'));
     await tester.pumpAndSettle();
     expect(tester.widget<TextField>(multiplier).controller!.text, '3.0');
+    expect(find.textContaining('9.0 倍'), findsOneWidget);
+    final smooth = find.textContaining('流畅 ');
+    await tester.ensureVisible(smooth);
+    await tester.pumpAndSettle();
+    await tester.tap(smooth);
+    await tester.pumpAndSettle();
+    expect(double.parse(tester.widget<TextField>(multiplier).controller!.text),
+        inInclusiveRange(0.5, 1));
     await tester.enterText(multiplier, '4');
     await tester.tap(save);
     await tester.pumpAndSettle();

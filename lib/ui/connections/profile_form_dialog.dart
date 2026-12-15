@@ -475,16 +475,23 @@ class _ProfileFormDialogState extends State<ProfileFormDialog> {
 
   Widget _buildResolutionPicker(ThemeData theme, ColorScheme cs) {
     final multiplier = _multiplier;
-    final resolution = multiplier == null
-        ? null
-        : resolutionForView(
-            View.of(context),
-            DisplayConfig(
-              orientationLock: _orientationLock,
-              resolutionMultiplier: multiplier,
-            ),
-            widget.dockRows,
-          );
+    final view = View.of(context);
+    final display = DisplayConfig(orientationLock: _orientationLock);
+    SessionResolution resolve(double factor) => resolutionForView(
+      view,
+      display.copyWith(resolutionMultiplier: factor),
+      widget.dockRows,
+    );
+    final native = resolve(1);
+    final smooth = smoothMultiplier(native);
+    final resolution = multiplier == null ? null : resolve(multiplier);
+    void selectFactor(double value) {
+      FocusScope.of(context).unfocus();
+      setState(() {
+        _multiplierCtrl.text = '$value';
+        _errorMessage = null;
+      });
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -496,20 +503,21 @@ class _ProfileFormDialogState extends State<ProfileFormDialog> {
           selected: multiplier ?? 0,
           columns: 4,
           labelOf: (value) => '${value == 1.5 ? value : value.toInt()}×',
-          onChanged: (value) {
-            FocusScope.of(context).unfocus();
-            setState(() {
-              _multiplierCtrl.text = '$value';
-              _errorMessage = null;
-            });
-          },
+          onChanged: selectFactor,
         ),
         const SizedBox(height: 10),
         TextField(
           key: const ValueKey('resolution_multiplier'),
           controller: _multiplierCtrl,
           keyboardType: const TextInputType.numberWithOptions(decimal: true),
-          decoration: _uniformInputDecoration(cs, label: '自定倍率（0.5～3）'),
+          decoration: _uniformInputDecoration(
+            cs,
+            label: '自定倍率（0.5～3）',
+            suffixIcon: TextButton(
+              onPressed: () => selectFactor(smooth),
+              child: Text('流畅 $smooth×'),
+            ),
+          ),
           onChanged: (_) => setState(() => _errorMessage = null),
         ),
         const SizedBox(height: 6),
@@ -523,7 +531,9 @@ class _ProfileFormDialogState extends State<ProfileFormDialog> {
           ),
         ),
         Text(
-          '已扣除${widget.dockRows == 2 ? '双' : '单'}排快捷栏和底部安全区。倍率越高，窗口越小，流量和解码负担越大。',
+          '已扣除${widget.dockRows == 2 ? '双' : '单'}排快捷栏和底部安全区。'
+          '${resolution == null ? '' : '像素量约为 1× 的 ${(resolution.width * resolution.height / (native.width * native.height)).toStringAsFixed(1)} 倍。'}'
+          '操作延迟高时可选「流畅」，保存后重新连接。',
           style: theme.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant),
         ),
       ],

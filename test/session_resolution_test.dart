@@ -38,6 +38,15 @@ void main() {
     );
   });
 
+  test('smooth preset targets the previous balanced pixel count', () {
+    final factor = smoothMultiplier(resolve(const DisplayConfig()));
+    expect(factor, 0.87);
+    final result = resolve(DisplayConfig(resolutionMultiplier: factor));
+    expect(result.width * result.height, lessThanOrEqualTo(1600 * 900));
+    expect(smoothMultiplier((width: 800, height: 600, limited: false)), 1);
+    expect(smoothMultiplier((width: 3840, height: 2160, limited: false)), 0.5);
+  });
+
   test('limits preserve aspect ratio and custom mode ignores multiplier', () {
     const display = DisplayConfig(resolutionMultiplier: 3);
     expect(resolve(display, size: const Size(4096, 2156)),

@@ -6,6 +6,12 @@ import 'special_key_bar.dart';
 
 typedef SessionResolution = ({int width, int height, bool limited});
 
+double smoothMultiplier(SessionResolution native) {
+  const pixelBudget = 1600 * 900;
+  final ratio = math.sqrt(pixelBudget / (native.width * native.height));
+  return (ratio * 100).floor().clamp(50, 100) / 100;
+}
+
 SessionResolution resolutionForView(
   FlutterView view,
   DisplayConfig display,

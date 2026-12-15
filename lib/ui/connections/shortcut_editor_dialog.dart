@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../models/shortcut_config.dart';
+import '../../models/shortcut_presets.dart';
 import '../../services/scancode_mapper.dart';
 import '../../services/shortcut_store.dart';
 import '../aer_keys.dart';
@@ -298,6 +299,67 @@ class _ShortcutEditorDialogState extends State<ShortcutEditorDialog> {
       if (item.placement == ShortcutPlacement.tray) _expanded = true;
     });
     _select(item);
+  }
+
+  void _replaceDraft(ShortcutLayout layout) {
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _draft = layout.items.toList();
+      _dockRows = layout.dockRows;
+      _selected = null;
+      _deleted = null;
+      _expanded = true;
+      _saveFailed = false;
+    });
+    if (_dockScrollController.hasClients) _dockScrollController.jumpTo(0);
+  }
+
+  Future<void> _choosePreset() async {
+    FocusScope.of(context).unfocus();
+    final preset = await showDialog<ShortcutPreset>(
+      context: context,
+      builder: (context) {
+        final theme = Theme.of(context);
+        return AdaptiveDialogShell(
+          title: const Text('快捷键模板'),
+          maxWidth: 520,
+          heightFactor: 0.85,
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('返回'),
+            ),
+          ],
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text('只替换常驻底栏，保留展开面板。选好后可继续编辑，保存后生效。'),
+              for (final rows in [_dockRows, 3 - _dockRows]) ...[
+                const SizedBox(height: 12),
+                Text(
+                  rows == 1 ? '单排' : '双排',
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    color: theme.colorScheme.primary,
+                  ),
+                ),
+                for (final option in ShortcutPreset.values.where(
+                  (item) => item.dockRows == rows,
+                ))
+                  ListTile(
+                    key: ValueKey(option),
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(option.label),
+                    subtitle: Text(option.preview),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => Navigator.pop(context, option),
+                  ),
+              ],
+            ],
+          ),
+        );
+      },
+    );
+    if (mounted && preset != null) _replaceDraft(preset.applyTo(_draft));
   }
 
   Future<void> _save() async {
@@ -641,23 +703,17 @@ class _ShortcutEditorDialogState extends State<ShortcutEditorDialog> {
         maxWidth: 620,
         heightFactor: 0.84,
         title: const Text('快捷键编辑'),
+        titleTrailing: TextButton.icon(
+          onPressed: _saving ? null : _choosePreset,
+          icon: const Icon(Icons.dashboard_customize_outlined, size: 18),
+          label: const Text('模板'),
+        ),
         actions: [
           TextButton(
             key: AerKeys.shortcutEditorResetButton,
             onPressed: _saving
                 ? null
-                : () {
-                    FocusScope.of(context).unfocus();
-                    setState(() {
-                      final defaults = ShortcutLayout.defaults();
-                      _draft = defaults.items.toList();
-                      _dockRows = defaults.dockRows;
-                      _selected = null;
-                      _deleted = null;
-                      _expanded = true;
-                      _saveFailed = false;
-                    });
-                  },
+                : () => _replaceDraft(ShortcutLayout.defaults()),
             child: const Text('恢复默认'),
           ),
           TextButton(
