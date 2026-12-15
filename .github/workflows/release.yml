@@ -119,11 +119,6 @@ jobs:
           FINGERPRINT: ${{ vars.ANDROID_SIGNING_SHA256 }}
         run: |
           set -euo pipefail
-          verifier="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)"
-          report="$("$verifier" verify --print-certs aer-rdp.apk)"
-          actual="$(awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print $NF}' <<< "$report")"
-          expected="${FINGERPRINT//:/}"
-          [[ "${actual,,}" == "${expected,,}" ]] || { echo "::error::Unexpected APK signer"; exit 1; }
           python3 scripts/verify-release.py aer-rdp.apk
 
       - name: Upload aer-rdp.apk artifact

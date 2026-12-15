@@ -1,3 +1,5 @@
+import base64
+import hashlib
 import os
 import plistlib
 import re
@@ -13,11 +15,31 @@ def require(condition, message):
         raise SystemExit(message)
 
 
+def verify_signer(report, fingerprint):
+    expected = fingerprint.replace(":", "").lower()
+    require(re.fullmatch(r"[a-f0-9]{64}", expected), "Invalid expected certificate fingerprint")
+    blocks = re.findall(
+        r"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", report, re.S
+    )
+    require(blocks and len(blocks) == report.count("-----BEGIN CERTIFICATE-----"),
+            "Missing or incomplete APK signer certificate")
+    for block in blocks:
+        der = base64.b64decode("".join(block.split()), validate=True)
+        actual = hashlib.sha256(der).hexdigest()
+        print(f"APK signer certificate SHA-256: {actual}")
+        require(actual == expected, "Unexpected APK signer")
+
+
 def verify_apk(archive, version, build):
     tools = Path(os.environ["ANDROID_HOME"]) / "build-tools"
     candidates = list(tools.glob("*/aapt"))
     require(candidates, "Missing Android build-tools/aapt")
     aapt = max(candidates, key=lambda path: tuple(map(int, re.findall(r"\d+", path.parent.name))))
+    report = subprocess.check_output(
+        [aapt.with_name("apksigner"), "verify", "--print-certs-pem", archive.filename],
+        text=True,
+    )
+    verify_signer(report, os.environ["FINGERPRINT"])
     badging = subprocess.check_output([aapt, "dump", "badging", archive.filename], text=True)
     package = next((line for line in badging.splitlines() if line.startswith("package:")), "")
     fields = dict(re.findall(r"(\w+)='([^']*)'", package))
