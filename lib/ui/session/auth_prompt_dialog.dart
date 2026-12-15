@@ -36,6 +36,7 @@ class _AuthPromptDialogState extends State<AuthPromptDialog> {
   late final TextEditingController _domainCtrl;
   final TextEditingController _passwordCtrl = TextEditingController();
   bool _obscure = true;
+  bool _readFailed = false;
 
   @override
   void initState() {
@@ -53,10 +54,16 @@ class _AuthPromptDialogState extends State<AuthPromptDialog> {
   }
 
   Future<void> _fillFromSaved(SavedCredential item) async {
-    final secret =
-        await widget.credentialVault?.loadVaultSecret(item.id) ?? '';
+    final String secret;
+    try {
+      secret = await widget.credentialVault?.loadVaultSecret(item.id) ?? '';
+    } on CredentialStorageException {
+      if (mounted) setState(() => _readFailed = true);
+      return;
+    }
     if (!mounted) return;
     setState(() {
+      _readFailed = false;
       if (item.kind == CredentialKind.account) {
         if (item.username.isNotEmpty) _userCtrl.text = item.username;
         _domainCtrl.text = item.domain;
@@ -109,6 +116,11 @@ class _AuthPromptDialogState extends State<AuthPromptDialog> {
             ),
             const SizedBox(height: 8),
           ],
+          if (_readFailed)
+            Text(
+              '凭据读取失败，请重试或手动填写。',
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
           if (savedItems.isNotEmpty) ...[
             Wrap(
               spacing: 6,

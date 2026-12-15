@@ -42,8 +42,12 @@ void main() {
 
   test('a failed read does not switch future changes to memory only', () async {
     await vault.savePassword('profile', 'test-original');
+    expect(await vault.loadPassword('missing'), isNull);
     backend.unavailable = true;
-    expect(await vault.loadPassword('profile'), isNull);
+    await expectLater(
+      vault.loadPassword('profile'),
+      throwsA(isA<CredentialStorageException>()),
+    );
     await expectLater(
       vault.savePassword('profile', 'test-replacement'),
       throwsA(isA<CredentialStorageException>()),
@@ -56,6 +60,59 @@ void main() {
     expect(await vault.loadPassword('profile'), 'test-original');
     await vault.deletePassword('profile');
     expect(backend.values, isEmpty);
+  });
+
+  testWidgets('failed history read never submits an empty password', (tester) async {
+    final history = QuickConnectHistoryStore.inMemory();
+    addTearDown(history.dispose);
+    final (entry, _) = await history.recordConnection(
+      host: '192.0.2.1',
+      port: 3389,
+      hasSavedPassword: true,
+    );
+    await vault.saveQuickConnectPassword(entry.id, 'test-quick');
+    await tester.pumpWidget(
+      MaterialApp(
+        home: QuickConnectDialog(historyStore: history, credentialVault: vault),
+      ),
+    );
+    backend.unavailable = true;
+    await tester.tap(find.byTooltip('直接连接'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('密码读取失败'), findsOneWidget);
+    expect(find.byType(QuickConnectDialog), findsOneWidget);
+    expect(history.entries.single.hasSavedPassword, isTrue);
+    backend.unavailable = false;
+    expect(await vault.loadQuickConnectPassword(entry.id), 'test-quick');
+  });
+
+  testWidgets('failed vault reads block reveal, copy and editing', (tester) async {
+    final store = SavedCredentialStore.inMemory([
+      SavedCredential(id: 'account', name: 'Demo', updatedAt: DateTime.utc(2026)),
+    ]);
+    addTearDown(store.dispose);
+    await vault.saveVaultSecret('account', 'test-vault');
+    await tester.pumpWidget(
+      MaterialApp(
+        home: CredentialVaultDialog(
+          credentialVault: vault,
+          savedCredentialStore: store,
+        ),
+      ),
+    );
+    backend.unavailable = true;
+    for (final action in ['查看内容', '复制密码/密钥', '编辑']) {
+      await tester.tap(find.byTooltip(action));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('凭据读取失败'), findsOneWidget);
+      expect(find.byTooltip('隐藏内容'), findsNothing);
+      expect(find.byType(TextField), findsNothing);
+    }
+    backend.unavailable = false;
+    await tester.tap(find.byTooltip('查看内容'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('凭据读取失败'), findsNothing);
+    expect(find.byTooltip('隐藏内容'), findsOneWidget);
   });
 
   testWidgets('failed deletion keeps the vault entry and its bindings',

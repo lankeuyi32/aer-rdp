@@ -76,27 +76,30 @@ class _QuickConnectDialogState extends State<QuickConnectDialog> {
     QuickConnectEntry entry, {
     required bool connectImmediately,
   }) async {
-    _hostCtrl.text = entry.host;
-    _portCtrl.text = '${entry.port}';
-    _userCtrl.text = entry.username;
-    _domainCtrl.text = entry.domain;
-
     final String? validCredId =
         widget.savedCredentialStore?.byId(entry.credentialId) != null
             ? entry.credentialId
             : null;
-    _selectedCredentialId = validCredId;
-
     String loadedPw = '';
-    if (validCredId == null &&
-        entry.hasSavedPassword &&
-        widget.credentialVault != null) {
-      loadedPw =
-          await widget.credentialVault!.loadQuickConnectPassword(entry.id) ??
-              '';
+    if (validCredId == null && entry.hasSavedPassword) {
+      try {
+        final vault = widget.credentialVault;
+        if (vault == null) throw const CredentialStorageException();
+        loadedPw = await vault.loadQuickConnectPassword(entry.id) ?? '';
+      } on CredentialStorageException {
+        if (mounted) {
+          setState(() => _errorMessage = '密码读取失败，请检查系统安全存储后重试。');
+        }
+        return;
+      }
     }
     if (!mounted) return;
     setState(() {
+      _hostCtrl.text = entry.host;
+      _portCtrl.text = '${entry.port}';
+      _userCtrl.text = entry.username;
+      _domainCtrl.text = entry.domain;
+      _selectedCredentialId = validCredId;
       _passwordCtrl.text = loadedPw;
       _rememberPassword = entry.hasSavedPassword || validCredId != null;
       _errorMessage = null;

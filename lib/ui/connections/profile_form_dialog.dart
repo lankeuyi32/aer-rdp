@@ -31,6 +31,7 @@ class ProfileFormDialog extends StatefulWidget {
     this.credentialVault,
     this.certTrustStore,
     this.savedCredentialStore,
+    this.onCredentialDeleted,
   });
 
   final ConnectionProfile? existing;
@@ -38,6 +39,7 @@ class ProfileFormDialog extends StatefulWidget {
   final CredentialVault? credentialVault;
   final CertTrustStore? certTrustStore;
   final SavedCredentialStore? savedCredentialStore;
+  final ValueChanged<String>? onCredentialDeleted;
 
   @override
   State<ProfileFormDialog> createState() => _ProfileFormDialogState();
@@ -125,15 +127,22 @@ class _ProfileFormDialogState extends State<ProfileFormDialog> {
       if (existing.credentialId == null &&
           existing.authMode == AuthMode.saved &&
           widget.credentialVault != null) {
-        widget.credentialVault!.loadPassword(existing.id).then((pw) {
-          if (!mounted) return;
-          setState(() {
-            _passwordLoaded = pw != null;
-          });
-          if (pw != null && !_passwordTouched && _passwordCtrl.text.isEmpty) {
-            _passwordCtrl.text = pw;
-          }
-        });
+        _loadSavedPassword(existing.id);
+      }
+    }
+  }
+
+  Future<void> _loadSavedPassword(String id) async {
+    try {
+      final password = await widget.credentialVault!.loadPassword(id);
+      if (!mounted) return;
+      _passwordLoaded = password != null;
+      if (password != null && !_passwordTouched && _passwordCtrl.text.isEmpty) {
+        _passwordCtrl.text = password;
+      }
+    } on CredentialStorageException {
+      if (mounted && !_passwordTouched) {
+        setState(() => _errorMessage = '密码读取失败，留空可保留原密码。');
       }
     }
   }
@@ -184,6 +193,7 @@ class _ProfileFormDialogState extends State<ProfileFormDialog> {
         savedCredentialStore: vaultStore,
         credentialVault: vault,
         certTrustStore: widget.certTrustStore,
+        onCredentialDeleted: widget.onCredentialDeleted,
       ),
     );
   }

@@ -17,7 +17,10 @@ else
   echo "INFO: xcrun/iPhoneOS.sdk unavailable on $(uname -s); skipping native C-sysroot iOS check (ring/libz-sys require macOS Xcode SDK)."
   grep -q 'TARGETED_DEVICE_FAMILY = "1,2";' ios/Runner.xcodeproj/project.pbxproj
   grep -q '<key>UISupportsIndirectInputEvents</key>' ios/Runner/Info.plist
-  grep -q '<string>audio</string>' ios/Runner/Info.plist
+  if grep -q '<string>audio</string>' ios/Runner/Info.plist; then
+    echo "Unexpected background audio mode" >&2
+    exit 1
+  fi
 fi
 
 echo "=== [3/5] cargo ndk (arm64-v8a, x86_64) -p rdp-ffi ==="

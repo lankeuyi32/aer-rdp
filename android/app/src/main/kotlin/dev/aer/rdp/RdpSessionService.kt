@@ -77,6 +77,7 @@ class RdpSessionService : Service() {
             .setContentText(subtitle)
             .setContentIntent(returnToApp)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

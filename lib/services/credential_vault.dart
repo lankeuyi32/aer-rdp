@@ -10,7 +10,11 @@ abstract class SecretStorageBackend {
 class FlutterSecureStorageBackend implements SecretStorageBackend {
   const FlutterSecureStorageBackend([
     FlutterSecureStorage? storage,
-  ]) : _storage = storage ?? const FlutterSecureStorage();
+  ]) : _storage = storage ?? const FlutterSecureStorage(
+          iOptions: IOSOptions(
+            accessibility: KeychainAccessibility.unlocked_this_device,
+          ),
+        );
 
   final FlutterSecureStorage _storage;
 
@@ -78,11 +82,7 @@ class CredentialVault {
     if (_inMemoryOnly) {
       return _memory[key];
     }
-    try {
-      return await _access(() => _backend.read(key: key));
-    } on CredentialStorageException {
-      return null;
-    }
+    return _access(() => _backend.read(key: key));
   }
 
   Future<void> _deleteRaw(String key) async {

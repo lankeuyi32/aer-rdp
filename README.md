@@ -2,7 +2,7 @@
 
 Aer RDP 是面向 Android 和 iPad 的远程桌面客户端，支持保存连接、快速连接、触控操作、组合键和远程音频。Flutter 负责界面，Rust 负责 RDP 会话和解码。
 
-## 0.3.0 预览
+## 0.3.0
 
 添加或编辑设备时，在「显示与画质」中选择「自动适配」。连接时会从设备物理分辨率扣除底部安全区和一排或两排快捷栏，再将剩余宽高分别乘以设定倍率。可以点选 1×、1.5×、2×、3×，也可以输入 0.5～3 之间的小数。保存前可查看预计桌面尺寸。
 
@@ -64,7 +64,7 @@ APK 位于 `build/app/outputs/flutter-apk/`。正式构建运行 `bash scripts/b
 
 ### GitHub 发布
 
-在仓库的 Settings → Secrets and variables → Actions 配置以下内容。保留同一把正式签名密钥并单独备份，确保后续版本可以覆盖升级。
+在仓库 Settings → Environments 创建 `android-release` 环境，只允许 `v*` 标签部署，在该环境配置以下内容。保留同一把正式签名密钥并单独备份，确保后续版本可以覆盖升级。
 
 | 类型 | 名称 | 内容 |
 | --- | --- | --- |
@@ -76,7 +76,7 @@ APK 位于 `build/app/outputs/flutter-apk/`。正式构建运行 `bash scripts/b
 
 可用 `keytool -list -v -keystore "$ANDROID_KEYSTORE_PATH" -alias "$ANDROID_KEY_ALIAS"` 在本机核对证书指纹。不要使用密钥库文件本身的哈希。
 
-先更新 `pubspec.yaml` 的 `X.Y.Z+构建号`，构建号须高于所有其他正式标签。在目标提交推送 `vX.Y.Z` 标签后，[发布工作流](.github/workflows/release.yml) 会核对版本、构建应用并检验 APK 签名。已有 Release 不会被覆盖。手动选择分支运行只生成构建产物。
+先更新 `pubspec.yaml` 的 `X.Y.Z+构建号`，构建号须高于所有其他正式标签。在已合入主分支的提交上推送 `vX.Y.Z` 标签后，[发布工作流](.github/workflows/release.yml) 会核对版本、构建并验证 APK 和 IPA，发布时附带 `SHA256SUMS.txt`。已有 Release 不会被覆盖。手动重试请选择同一版本标签。
 
 ## Windows 同步到 Linux 构建机
 

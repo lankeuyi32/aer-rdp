@@ -49,13 +49,19 @@ class _CredentialVaultDialogState extends State<CredentialVaultDialog> {
     if (mounted) setState(() {});
   }
 
-  Future<void> _openCreateOrEdit([SavedCredential? existing]) async {
-    String initialSecret = '';
-    if (existing != null) {
-      initialSecret =
-          await widget.credentialVault.loadVaultSecret(existing.id) ?? '';
+  Future<String?> _readSecret(SavedCredential item) async {
+    setState(() => _storageError = null);
+    try {
+      return await widget.credentialVault.loadVaultSecret(item.id) ?? '';
+    } on CredentialStorageException {
+      if (mounted) setState(() => _storageError = '凭据读取失败，请检查系统安全存储后重试。');
+      return null;
     }
-    if (!mounted) return;
+  }
+
+  Future<void> _openCreateOrEdit([SavedCredential? existing]) async {
+    final initialSecret = existing == null ? '' : await _readSecret(existing);
+    if (!mounted || initialSecret == null) return;
 
     final res = await showDialog<_CredentialEditResult>(
       context: context,
@@ -88,20 +94,21 @@ class _CredentialVaultDialogState extends State<CredentialVaultDialog> {
       });
       return;
     }
-    final secret = await widget.credentialVault.loadVaultSecret(item.id);
-    if (!mounted) return;
+    final secret = await _readSecret(item);
+    if (!mounted || secret == null) return;
     setState(() {
-      _revealedSecrets[item.id] = secret ?? '';
+      _revealedSecrets[item.id] = secret;
     });
   }
 
   Future<void> _copySecret(SavedCredential item) async {
-    final secret = await widget.credentialVault.loadVaultSecret(item.id);
-    if (secret == null || secret.isEmpty) return;
+    final secret = await _readSecret(item);
+    if (!mounted || secret == null || secret.isEmpty) return;
     try {
       await Clipboard.setData(ClipboardData(text: secret));
     } catch (_) {
-      // Clipboard may be unavailable in headless tests.
+      if (mounted) setState(() => _storageError = '复制失败，请重试。');
+      return;
     }
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(

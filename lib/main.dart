@@ -277,13 +277,21 @@ class _AerRdpAppState extends State<AerRdpApp> with WidgetsBindingObserver {
     _reconnecting = isReconnect;
     await _cancelPendingHandshake();
     // A retry uses the credentials that were accepted by the original session.
-    var credentials = isReconnect
-        ? reconnectCredentials
-        : await _loadInitialCredentials(
-            profile,
-            explicitPassword: explicitPassword,
-            ephemeral: ephemeral,
-          );
+    AuthCredentials? credentials;
+    try {
+      credentials = isReconnect
+          ? reconnectCredentials
+          : await _loadInitialCredentials(
+              profile,
+              explicitPassword: explicitPassword,
+              ephemeral: ephemeral,
+            );
+    } on CredentialStorageException {
+      if (mounted && generation == _connectionGeneration) {
+        _showDisconnectReason('凭据读取失败，请检查系统安全存储后重试。');
+      }
+      return;
+    }
     if (!mounted || generation != _connectionGeneration) return;
 
     final String? pinnedSha256 = _certTrustStore.getPinnedFingerprint(
@@ -306,7 +314,7 @@ class _AerRdpAppState extends State<AerRdpApp> with WidgetsBindingObserver {
       const MethodChannel('dev.aer.rdp/display')
           .invokeMethod<void>('log', <String, Object?>{
         'message':
-            'connect host=${profile.host}:${profile.port} size=${effW}x$effH audio=${profile.audioConfig.mode.jsonValue} fps=${profile.displayConfig.targetFps} bw=${profile.displayConfig.bandwidthMode.jsonValue}->${effBw.jsonValue}',
+            'connect size=${effW}x$effH audio=${profile.audioConfig.mode.jsonValue} fps=${profile.displayConfig.targetFps} bw=${profile.displayConfig.bandwidthMode.jsonValue}->${effBw.jsonValue}',
       }).catchError((_) {}),
     );
 

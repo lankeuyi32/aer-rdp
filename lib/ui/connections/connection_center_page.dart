@@ -117,6 +117,11 @@ class _ConnectionCenterPageState extends State<ConnectionCenterPage> {
     }
   }
 
+  void _detachCredential(String deletedId) {
+    widget.profileStore.detachCredentialId(deletedId);
+    _historyStore.detachCredentialId(deletedId);
+  }
+
   Future<void> _openCredentialVault() async {
     await showDialog<void>(
       context: context,
@@ -124,10 +129,7 @@ class _ConnectionCenterPageState extends State<ConnectionCenterPage> {
         savedCredentialStore: _credStore,
         credentialVault: widget.credentialVault,
         certTrustStore: widget.certTrustStore,
-        onCredentialDeleted: (deletedId) {
-          widget.profileStore.detachCredentialId(deletedId);
-          _historyStore.detachCredentialId(deletedId);
-        },
+        onCredentialDeleted: _detachCredential,
       ),
     );
   }
@@ -144,6 +146,7 @@ class _ConnectionCenterPageState extends State<ConnectionCenterPage> {
     final res = await showDialog<ProfileFormResult>(
       context: context,
       builder: (_) => ProfileFormDialog(
+        onCredentialDeleted: _detachCredential,
         dockRows: (widget.shortcutStore ?? _fallbackShortcutStore).layout.dockRows,
         credentialVault: widget.credentialVault,
         certTrustStore: widget.certTrustStore,
@@ -161,6 +164,7 @@ class _ConnectionCenterPageState extends State<ConnectionCenterPage> {
     final res = await showDialog<ProfileFormResult>(
       context: context,
       builder: (_) => ProfileFormDialog(
+        onCredentialDeleted: _detachCredential,
         dockRows: (widget.shortcutStore ?? _fallbackShortcutStore).layout.dockRows,
         existing: profile,
         credentialVault: widget.credentialVault,
