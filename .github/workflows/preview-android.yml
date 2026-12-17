@@ -54,7 +54,7 @@ jobs:
           set -euo pipefail
           signing_dir="$(mktemp -d)"
           export ANDROID_KEYSTORE_PATH="$signing_dir/preview.p12"
-          trap 'rm -f -- "$ANDROID_KEYSTORE_PATH"' EXIT
+          trap 'rm -rf -- "$signing_dir"' EXIT
           ANDROID_KEYSTORE_PASSWORD="$(openssl rand -hex 32)"
           echo "::add-mask::$ANDROID_KEYSTORE_PASSWORD"
           export ANDROID_KEYSTORE_PASSWORD

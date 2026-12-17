@@ -11,6 +11,7 @@ on:
       - "crates/**"
       - "ios/**"
       - "pubspec.yaml"
+      - "pubspec.lock"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/build-ipa.yml"
@@ -65,14 +66,14 @@ jobs:
       - name: Install Dart & CocoaPods dependencies
         run: |
           flutter --version
-          flutter pub get
+          flutter pub get --enforce-lockfile
           flutter build ios --release --no-codesign --config-only
           (cd ios && pod install)
 
       - name: Run Flutter static analysis & unit tests
         run: |
-          flutter analyze
-          flutter test
+          flutter analyze --no-pub
+          flutter test --no-pub
 
       - name: Build unsigned iOS / iPadOS Runner.app
         run: |

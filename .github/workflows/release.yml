@@ -234,18 +234,19 @@ jobs:
         run: |
           cd release-assets
           sha256sum aer-rdp.apk aer-rdp-ipad.ipa > SHA256SUMS.txt
+          {
+            gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+              -f tag_name="$TAG" --jq .body 2>/dev/null || true
+            printf '\n'
+            cat <<'NOTES'
+          ## 安装
+          - Android 请下载 `aer-rdp.apk`（正式签名；旧调试签名版本无法直接覆盖安装，请先导出配置并确认可重新取得密码再卸载旧版，预览版与正式版可共存）。
+          - iPadOS / iOS 请下载 `aer-rdp-ipad.ipa`（未签名，需自行签名后侧载）。
+          - 可使用 `SHA256SUMS.txt` 核对下载文件。
+          NOTES
+          } > release-notes.md
           gh release create "$TAG" aer-rdp.apk aer-rdp-ipad.ipa SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --title "Aer RDP $TAG" \
-            --notes-file - <<'NOTES'
-          ## 新功能
-          - 根据屏幕可用区域自动计算远程分辨率，支持 0.5～3 倍自定义倍率和「流畅」快选。
-          - 新增常用、办公、终端各一套单排和双排快捷键模板。
-          - 新设备默认字符直输和等比显示，修复安全存储读取失败时可能误删密码的问题。
-
-          ## 安装
-          - Android 请下载 `aer-rdp.apk`。本版启用固定正式签名。旧调试签名版本可能无法覆盖安装，请先导出配置并确认可重新取得密码，再卸载旧版。预览版与正式版可共存。
-          - iPadOS / iOS 请下载 `aer-rdp-ipad.ipa`。此包未签名，需自行签名后侧载。
-          - 可使用 `SHA256SUMS.txt` 核对下载文件。
-          NOTES
+            --notes-file release-notes.md
