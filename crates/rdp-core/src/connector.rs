@@ -225,7 +225,11 @@ fn build_connector_config(
         performance_flags,
         license_cache: None,
         timezone_info: TimezoneInfo::default(),
-        compression_type: Some(CompressionType::K64),
+        compression_type: if matches!(config.bandwidth_mode, BandwidthMode::HighQuality) {
+            None
+        } else {
+            Some(CompressionType::K64)
+        },
         enable_server_pointer: config.enable_server_pointer,
         pointer_software_rendering: config.pointer_software_rendering,
         multitransport_flags: None,
@@ -545,6 +549,7 @@ mod tests {
         assert_eq!(bmp_hq.color_depth, 32);
         assert!(bmp_hq.lossy_compression);
         assert_eq!(cfg_hq.connection_type, ConnectionType::Lan);
+        assert_eq!(cfg_hq.compression_type, None);
         assert!(
             cfg_hq
                 .performance_flags

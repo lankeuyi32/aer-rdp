@@ -12,7 +12,7 @@ pub mod types;
 
 pub use audio::{AudioJitterBuffer, AudioStreamFormat};
 pub use frame_present::{
-    FramePresentSink, get_global_frame_present_sink, latest_published_frame,
+    FramePresentSink, active_session_id, get_global_frame_present_sink, latest_published_frame,
     set_global_frame_present_sink,
 };
 pub use framebuffer::{DirtyRect, Framebuffer};
