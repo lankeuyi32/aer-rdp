@@ -60,6 +60,15 @@ impl FixedCircularBuffer {
         Ok(())
     }
 
+    /// Appends one byte, the per-literal fast path of `io::Write::write`.
+    pub(crate) fn push(&mut self, byte: u8) {
+        self.buffer[self.position] = byte;
+        self.position += 1;
+        if self.position == self.buffer.len() {
+            self.position = 0;
+        }
+    }
+
     /// The byte `distance` positions before the write position.
     ///
     /// INVARIANT: `0 < distance <= self.buffer.len()`. The callers are the compressor's history,

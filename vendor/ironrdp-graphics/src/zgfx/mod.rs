@@ -11,16 +11,13 @@ use std::sync::LazyLock;
 
 pub use api::{CompressionMode, compress_and_wrap_egfx, wrap_uncompressed_recorded};
 use bitvec::bits;
-use bitvec::field::BitField as _;
 use bitvec::order::Msb0;
 use bitvec::slice::BitSlice;
-use byteorder::WriteBytesExt as _;
 pub use compressor::Compressor;
 pub use wrapper::{wrap_compressed, wrap_uncompressed};
 
 use self::circular_buffer::FixedCircularBuffer;
 use self::control_messages::{BulkEncodedData, CompressionFlags, SegmentedDataPdu};
-use crate::utils::Bits;
 
 /// Sliding window size shared by compressor and decompressor.
 pub(crate) const HISTORY_SIZE: usize = 2_500_000;
@@ -146,8 +143,6 @@ impl Decompressor {
             return Ok(0);
         }
 
-        let mut bits = BitSlice::from_slice(encoded_data);
-
         // The low 3 bits of the last byte indicate the number of unused bits in the final
         // byte (0-7); MS-RDPEGFX 3.1.9.1.2.4 reserves the five high-order bits. Mask them
         // off rather than reading the whole byte, or a sender that leaves them non-zero
@@ -161,42 +156,36 @@ impl Decompressor {
             .checked_mul(encoded_data.len() - 1)
             .and_then(|n| n.checked_sub(trailing_unused))
             .ok_or(ZgfxError::InvalidTrailingBitCount(trailing_unused))?;
-        bits = &bits[..bit_count];
-        let mut bits = Bits::new(bits);
+        let mut bits = BitReader::new(encoded_data, bit_count);
         let mut bytes_written = 0;
 
-        while !bits.is_empty() {
-            // Token prefix lookup uses bit-budget-aware indexing so a truncated
-            // segment whose remaining bits are shorter than every prefix surfaces
-            // as TokenBitsNotFound rather than an out-of-range slice panic.
-            let token = TOKEN_TABLE
-                .iter()
-                .find(|token| bits.get(..token.prefix.len()).is_some_and(|s| s == token.prefix))
-                .ok_or(ZgfxError::TokenBitsNotFound)?;
-            // The prefix length was just validated by the find above; this split
-            // cannot exceed the remaining bit budget.
-            let _prefix = bits.split_to(token.prefix.len());
+        while bits.remaining() > 0 {
+            // The token codes are prefix-free, so the next TOKEN_LOOKUP_BITS bits select at
+            // most one token. A prefix longer than the remaining bit budget surfaces as
+            // TokenBitsNotFound, as does an unassigned code.
+            let (prefix_len, token_index) = TOKEN_LOOKUP[bits.peek_lookup_index()];
+            let prefix_len = usize::from(prefix_len);
+            if prefix_len == 0 || prefix_len > bits.remaining() {
+                return Err(ZgfxError::TokenBitsNotFound);
+            }
+            bits.skip(prefix_len);
 
-            match token.ty {
+            match TOKEN_TABLE[usize::from(token_index)].ty {
                 TokenType::NullLiteral => {
                     // The prefix value is encoded with a "0" prefix,
                     // then read 8 bits containing the byte to output.
-                    let value = bits
-                        .try_split_to(8)
-                        .ok_or(ZgfxError::IncompleteBitStream {
-                            needed: 8,
-                            remaining: bits.len(),
-                        })?
-                        .load_be::<u8>();
+                    let value = bits.read(8).ok_or(ZgfxError::IncompleteBitStream {
+                        needed: 8,
+                        remaining: bits.remaining(),
+                    })?;
+                    let value = u8::try_from(value).expect("8-bit read fits in u8");
 
-                    self.history.write_u8(value)?;
+                    self.history.push(value);
                     output.push(value);
                     bytes_written += 1;
                 }
                 TokenType::Literal { literal_value } => {
-                    self.history
-                        .write_u8(literal_value)
-                        .expect("circular buffer does not fail");
+                    self.history.push(literal_value);
                     output.push(literal_value);
                     bytes_written += 1;
                 }
@@ -244,8 +233,113 @@ impl Default for Decompressor {
     }
 }
 
+/// Number of leading bits that index [`TOKEN_LOOKUP`]; the longest token prefix is 9 bits.
+const TOKEN_LOOKUP_BITS: usize = 9;
+
+/// Maps the next [`TOKEN_LOOKUP_BITS`] bits to `(prefix length, index into TOKEN_TABLE)`.
+/// A prefix length of 0 marks a code no token starts with.
+static TOKEN_LOOKUP: LazyLock<[(u8, u8); 1 << TOKEN_LOOKUP_BITS]> = LazyLock::new(|| {
+    let mut lookup = [(0u8, 0u8); 1 << TOKEN_LOOKUP_BITS];
+    for (index, token) in TOKEN_TABLE.iter().enumerate() {
+        let len = token.prefix.len();
+        let code = token
+            .prefix
+            .iter()
+            .fold(0usize, |code, bit| (code << 1) | usize::from(*bit));
+        let shift = TOKEN_LOOKUP_BITS - len;
+        let entry = (
+            u8::try_from(len).expect("token prefix fits in u8"),
+            u8::try_from(index).expect("token index fits in u8"),
+        );
+        for suffix in 0..(1usize << shift) {
+            lookup[(code << shift) | suffix] = entry;
+        }
+    }
+    lookup
+});
+
+/// MSB-first reader over the first `end` bits of a byte slice.
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    end: usize,
+}
+
+impl<'a> BitReader<'a> {
+    /// INVARIANT: `end <= data.len() * 8`.
+    fn new(data: &'a [u8], end: usize) -> Self {
+        debug_assert!(end <= data.len() * 8);
+        Self { data, pos: 0, end }
+    }
+
+    fn remaining(&self) -> usize {
+        self.end - self.pos
+    }
+
+    /// The 32 bits at the read position, MSB first; bits past the slice read as zero.
+    fn peek32(&self) -> u32 {
+        let byte = self.pos / 8;
+        let mut window = 0u64;
+        for offset in 0..5 {
+            window = (window << 8) | u64::from(self.data.get(byte + offset).copied().unwrap_or(0));
+        }
+        let aligned = (window << (self.pos % 8)) >> 8;
+        u32::try_from(aligned & 0xFFFF_FFFF).expect("masked to 32 bits")
+    }
+
+    fn peek_lookup_index(&self) -> usize {
+        usize::try_from(self.peek32() >> (32 - TOKEN_LOOKUP_BITS)).expect("9-bit index fits in usize")
+    }
+
+    /// INVARIANT: `n <= self.remaining()`.
+    fn skip(&mut self, n: usize) {
+        debug_assert!(n <= self.remaining());
+        self.pos += n;
+    }
+
+    /// Reads `n <= 64` bits as a big-endian value, or `None` past the bit budget.
+    fn read(&mut self, n: usize) -> Option<u64> {
+        if n > self.remaining() || n > 64 {
+            return None;
+        }
+        let mut value = 0u64;
+        let mut left = n;
+        while left > 0 {
+            let take = left.min(32);
+            let chunk = u64::from(self.peek32() >> (32 - take));
+            value = value.checked_shl(u32::try_from(take).expect("at most 32")).unwrap_or(0) | chunk;
+            self.pos += take;
+            left -= take;
+        }
+        Some(value)
+    }
+
+    fn leading_ones(&self) -> usize {
+        let mut pos = self.pos;
+        while pos < self.end && (self.data[pos / 8] >> (7 - pos % 8)) & 1 == 1 {
+            pos += 1;
+        }
+        pos - self.pos
+    }
+
+    fn bits_into_byte(&self) -> usize {
+        self.pos % 8
+    }
+
+    /// Takes `len` whole bytes at a byte-aligned read position, or `None` past the bit budget.
+    fn read_aligned_bytes(&mut self, len: usize) -> Option<&'a [u8]> {
+        debug_assert_eq!(self.pos % 8, 0);
+        if len.checked_mul(8)? > self.remaining() {
+            return None;
+        }
+        let start = self.pos / 8;
+        self.pos += len * 8;
+        self.data.get(start..start + len)
+    }
+}
+
 fn handle_match(
-    bits: &mut Bits<'_>,
+    bits: &mut BitReader<'_>,
     distance_value_size: usize,
     distance_base: u32,
     history: &mut FixedCircularBuffer,
@@ -256,12 +350,13 @@ fn handle_match(
     // and number of additional value bits to be added to compute the full distance.
 
     let distance_value = bits
-        .try_split_to(distance_value_size)
+        .read(distance_value_size)
         .ok_or(ZgfxError::IncompleteBitStream {
             needed: distance_value_size,
-            remaining: bits.len(),
-        })?
-        .load_be::<u32>();
+            remaining: bits.remaining(),
+        })?;
+    let distance_value =
+        u32::try_from(distance_value).map_err(|_| ZgfxError::InvalidIntegralConversion("token's distance value"))?;
     let full_distance = distance_base
         .checked_add(distance_value)
         .ok_or(ZgfxError::InvalidIntegralConversion("token's full distance"))?;
@@ -286,7 +381,7 @@ fn handle_match(
 }
 
 fn read_unencoded_bytes(
-    bits: &mut Bits<'_>,
+    bits: &mut BitReader<'_>,
     history: &mut FixedCircularBuffer,
     output: &mut Vec<u8>,
     max_remaining: usize,
@@ -294,13 +389,11 @@ fn read_unencoded_bytes(
     // A match distance of zero is a special case,
     // which indicates that an unencoded run of bytes follows.
     // The count of bytes is encoded as a 15-bit value.
-    let length = bits
-        .try_split_to(15)
-        .ok_or(ZgfxError::IncompleteBitStream {
-            needed: 15,
-            remaining: bits.len(),
-        })?
-        .load_be::<usize>();
+    let length = bits.read(15).ok_or(ZgfxError::IncompleteBitStream {
+        needed: 15,
+        remaining: bits.remaining(),
+    })?;
+    let length = usize::try_from(length).map_err(|_| ZgfxError::InvalidIntegralConversion("unencoded byte count"))?;
 
     // Enforce the per-segment cap before any allocation. length is a 15-bit
     // value (max 32,767) so it can never exceed MAX_DECOMPRESSED_PER_SEGMENT,
@@ -315,13 +408,15 @@ fn read_unencoded_bytes(
         });
     }
 
-    if bits.remaining_bits_of_last_byte() > 0 {
-        let pad_to_byte_boundary = 8 - bits.remaining_bits_of_last_byte();
-        bits.try_split_to(pad_to_byte_boundary)
-            .ok_or(ZgfxError::IncompleteBitStream {
+    if bits.bits_into_byte() > 0 {
+        let pad_to_byte_boundary = 8 - bits.bits_into_byte();
+        if pad_to_byte_boundary > bits.remaining() {
+            return Err(ZgfxError::IncompleteBitStream {
                 needed: pad_to_byte_boundary,
-                remaining: bits.len(),
-            })?;
+                remaining: bits.remaining(),
+            });
+        }
+        bits.skip(pad_to_byte_boundary);
     }
 
     // length is a 15-bit value (max 32767); multiplied by 8 cannot overflow usize on
@@ -329,16 +424,13 @@ fn read_unencoded_bytes(
     let unencoded_bit_count = length
         .checked_mul(8)
         .ok_or(ZgfxError::InvalidIntegralConversion("unencoded byte-run bit count"))?;
-    let unencoded_bits = bits
-        .try_split_to(unencoded_bit_count)
+    let remaining = bits.remaining();
+    let unencoded_bytes = bits
+        .read_aligned_bytes(length)
         .ok_or(ZgfxError::IncompleteBitStream {
             needed: unencoded_bit_count,
-            remaining: bits.len(),
+            remaining,
         })?;
-
-    // FIXME: not very efficient, but we need to rework the `Bits` helper and refactor a bit otherwise
-    let unencoded_bits = unencoded_bits.to_bitvec();
-    let unencoded_bytes = unencoded_bits.as_raw_slice();
     history.write_all(unencoded_bytes)?;
     output.extend_from_slice(unencoded_bytes);
 
@@ -346,7 +438,7 @@ fn read_unencoded_bytes(
 }
 
 fn read_encoded_bytes(
-    bits: &mut Bits<'_>,
+    bits: &mut BitReader<'_>,
     distance: usize,
     history: &mut FixedCircularBuffer,
     output: &mut Vec<u8>,
@@ -361,10 +453,13 @@ fn read_encoded_bytes(
     let prefix_len = length_token_size
         .checked_add(1)
         .ok_or(ZgfxError::LengthTokenSizeTooLarge(length_token_size))?;
-    bits.try_split_to(prefix_len).ok_or(ZgfxError::IncompleteBitStream {
-        needed: prefix_len,
-        remaining: bits.len(),
-    })?;
+    if prefix_len > bits.remaining() {
+        return Err(ZgfxError::IncompleteBitStream {
+            needed: prefix_len,
+            remaining: bits.remaining(),
+        });
+    }
+    bits.skip(prefix_len);
 
     let length = if length_token_size == 0 {
         // special case
@@ -381,13 +476,11 @@ fn read_encoded_bytes(
         if value_bits >= usize_bits {
             return Err(ZgfxError::LengthTokenSizeTooLarge(length_token_size));
         }
-        let value = bits
-            .try_split_to(value_bits)
-            .ok_or(ZgfxError::IncompleteBitStream {
-                needed: value_bits,
-                remaining: bits.len(),
-            })?
-            .load_be::<usize>();
+        let value = bits.read(value_bits).ok_or(ZgfxError::IncompleteBitStream {
+            needed: value_bits,
+            remaining: bits.remaining(),
+        })?;
+        let value = usize::try_from(value).map_err(|_| ZgfxError::LengthTokenSizeTooLarge(length_token_size))?;
 
         let exponent = u32::try_from(value_bits).map_err(|_| ZgfxError::LengthTokenSizeTooLarge(length_token_size))?;
         let base = 1usize
