@@ -7,6 +7,7 @@ import android.util.Log
 import android.view.Display
 import android.view.Surface
 import android.view.WindowManager
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -25,6 +26,8 @@ class MainActivity : FlutterActivity() {
     private var immersiveModeEnabled = false
     private var sessionKeepAliveChannel: MethodChannel? = null
     private var videoTextureChannel: MethodChannel? = null
+    private var imeChannel: MethodChannel? = null
+    private var lastImeVisible: Boolean? = null
     private var videoProducer: TextureRegistry.SurfaceProducer? = null
     private val videoLibraryLoaded by lazy { loadVideoLibrary() }
     private val disconnectListener: () -> Unit = {
@@ -138,6 +141,24 @@ class MainActivity : FlutterActivity() {
         }
         RdpSessionService.onDisconnectRequested = disconnectListener
 
+        imeChannel = MethodChannel(messenger, "dev.aer.rdp/ime").apply {
+            setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "isImeVisible" -> result.success(currentImeVisible())
+                    else -> result.notImplemented()
+                }
+            }
+        }
+        // Floating and split IMEs report no bottom inset, so track visibility directly.
+        ViewCompat.setOnApplyWindowInsetsListener(window.decorView) { view, insets ->
+            val visible = insets.isVisible(WindowInsetsCompat.Type.ime())
+            if (visible != lastImeVisible) {
+                lastImeVisible = visible
+                imeChannel?.invokeMethod("imeVisibilityChanged", visible)
+            }
+            ViewCompat.onApplyWindowInsets(view, insets)
+        }
+
         videoTextureChannel = MethodChannel(messenger, "dev.aer.rdp/video_texture").apply {
             setMethodCallHandler { call, result ->
                 when (call.method) {
@@ -181,6 +202,10 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        ViewCompat.setOnApplyWindowInsetsListener(window.decorView, null)
+        imeChannel?.setMethodCallHandler(null)
+        imeChannel = null
+        lastImeVisible = null
         videoTextureChannel?.setMethodCallHandler(null)
         videoTextureChannel = null
         disposeVideoTexture()
@@ -191,6 +216,10 @@ class MainActivity : FlutterActivity() {
         }
         super.cleanUpFlutterEngine(flutterEngine)
     }
+
+    private fun currentImeVisible(): Boolean =
+        ViewCompat.getRootWindowInsets(window.decorView)
+            ?.isVisible(WindowInsetsCompat.Type.ime()) ?: false
 
     private external fun nativeAttachSurface(surface: Surface, width: Int, height: Int): Boolean
     private external fun nativeDetachSurface()

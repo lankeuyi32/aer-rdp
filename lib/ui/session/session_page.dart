@@ -12,6 +12,7 @@ import '../../services/android_session_service.dart';
 import '../../services/android_video_texture_service.dart';
 import '../../services/audio_sink_controller.dart';
 import '../../services/cert_trust_store.dart';
+import '../../services/ime_visibility_service.dart';
 import '../../services/rdp_session_client.dart';
 import '../../services/rust_rdp_session_client.dart';
 import '../../services/scancode_mapper.dart';
@@ -91,6 +92,7 @@ class _SessionPageState extends State<SessionPage>
   double _lastBottomInsetDp = 0.0;
   bool _imeWasCollapsedOnOpen = true;
   DateTime? _imeOpenRequestedAt;
+  bool _nativeImeSeenSinceOpen = false;
   FlutterView? _flutterView;
   bool _shortcutTrayExpanded = false;
   DateTime? _lastBackPressAt;
@@ -114,6 +116,7 @@ class _SessionPageState extends State<SessionPage>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    ImeVisibilityService.setListener(_onNativeImeVisibilityChanged);
     unawaited(_setImmersiveMode(true));
     unawaited(_applyOrientationLock());
     unawaited(_applyPreferredFrameRate(widget.profile.displayConfig.targetFps));
@@ -297,6 +300,7 @@ class _SessionPageState extends State<SessionPage>
   @override
   void dispose() {
     _hudBannerTimer?.cancel();
+    ImeVisibilityService.setListener(null);
     WidgetsBinding.instance.removeObserver(this);
     if (!_endedCalled) _leaveSessionPresentation();
     unawaited(_stopKeepAlive());
@@ -772,13 +776,30 @@ class _SessionPageState extends State<SessionPage>
     return KeyEventResult.handled;
   }
 
-  void _toggleKeyboard() {
+  void _onNativeImeVisibilityChanged(bool visible) {
+    if (!mounted || !_keyboardVisible) return;
+    if (visible) {
+      _nativeImeSeenSinceOpen = true;
+      _imeActuallyOpened = true;
+    } else if (_nativeImeSeenSinceOpen || !_isInImeOpenGracePeriod()) {
+      // Floating/split IMEs hide without changing the bottom inset.
+      _syncKeyboardDismissed();
+    }
+  }
+
+  Future<void> _toggleKeyboard() async {
+    bool nativeHidden = false;
+    if (_keyboardVisible && ImeVisibilityService.isSupported) {
+      final bool? nativeVisible = await ImeVisibilityService.isImeVisible();
+      if (!mounted) return;
+      nativeHidden = nativeVisible == false && !_isInImeOpenGracePeriod();
+    }
     final double bottomInsetDp = _currentBottomInsetDp();
     final bool imeDisconnected =
         _textInputConnection == null || !_textInputConnection!.attached;
     final bool shouldReopen =
         _keyboardVisible &&
-        (imeDisconnected || _isImeCollapsed(bottomInsetDp));
+        (nativeHidden || imeDisconnected || _isImeCollapsed(bottomInsetDp));
     if (!_keyboardVisible || shouldReopen) {
       if (shouldReopen) {
         // Recreate the connection when the system dismissed the IME silently.
@@ -789,6 +810,7 @@ class _SessionPageState extends State<SessionPage>
       _lastBottomInsetDp = bottomInsetDp;
       _imeWasCollapsedOnOpen = bottomInsetDp <= 80.0;
       _imeActuallyOpened = false;
+      _nativeImeSeenSinceOpen = false;
       _imeOpenRequestedAt = DateTime.now();
       setState(() {
         _keyboardVisible = true;
@@ -1139,7 +1161,7 @@ class _SessionPageState extends State<SessionPage>
                           unawaited(_sendSpecialKey(s)),
                       onCtrlAltDel: () => unawaited(_sendCtrlAltDel()),
                       onSendCombo: (combo) => unawaited(_sendKeyCombo(combo)),
-                      onToggleKeyboard: _toggleKeyboard,
+                      onToggleKeyboard: () => unawaited(_toggleKeyboard()),
                       onToggleExpanded: () {
                         setState(() {
                           _shortcutTrayExpanded = !_shortcutTrayExpanded;
