@@ -13,7 +13,10 @@ pub mod stat {
     pub const PRESENT_US_TOTAL: u32 = 6;
     pub const PRESENT_US_MAX: u32 = 7;
     pub const FRAMES_DROPPED: u32 = 8;
-    pub const COUNT: u32 = 9;
+    pub const H264_DECODES: u32 = 9;
+    pub const H264_US_TOTAL: u32 = 10;
+    pub const H264_US_MAX: u32 = 11;
+    pub const COUNT: u32 = 12;
 }
 
 struct SessionStats {
@@ -50,6 +53,13 @@ pub(crate) fn record_pdu(bytes: usize, process_time: Duration) {
     max(stat::PDU_PROCESS_US_MAX, us);
 }
 
+pub(crate) fn record_h264_decode(decode_time: Duration) {
+    let us = micros(decode_time);
+    add(stat::H264_DECODES, 1);
+    add(stat::H264_US_TOTAL, us);
+    max(stat::H264_US_MAX, us);
+}
+
 pub(crate) fn record_frame_published() {
     add(stat::FRAMES_PUBLISHED, 1);
 }
@@ -75,7 +85,9 @@ pub fn session_stat(id: u32) -> u64 {
         return 0;
     };
     match id {
-        stat::PDU_PROCESS_US_MAX | stat::PRESENT_US_MAX => value.swap(0, Ordering::Relaxed),
+        stat::PDU_PROCESS_US_MAX | stat::PRESENT_US_MAX | stat::H264_US_MAX => {
+            value.swap(0, Ordering::Relaxed)
+        }
         _ => value.load(Ordering::Relaxed),
     }
 }
@@ -93,6 +105,7 @@ mod tests {
         record_frame_presented(Duration::from_micros(200), true);
         record_frame_presented(Duration::from_micros(50), false);
         record_frame_dropped();
+        record_h264_decode(Duration::from_micros(700));
 
         assert_eq!(session_stat(stat::BYTES_RECEIVED), 150);
         assert_eq!(session_stat(stat::PDUS), 2);
@@ -104,6 +117,10 @@ mod tests {
         assert_eq!(session_stat(stat::FRAMES_PRESENTED), 1);
         assert_eq!(session_stat(stat::PRESENT_US_TOTAL), 250);
         assert_eq!(session_stat(stat::FRAMES_DROPPED), 1);
+        assert_eq!(session_stat(stat::H264_DECODES), 1);
+        assert_eq!(session_stat(stat::H264_US_TOTAL), 700);
+        assert_eq!(session_stat(stat::H264_US_MAX), 700);
+        assert_eq!(session_stat(stat::H264_US_MAX), 0);
         assert_eq!(session_stat(stat::COUNT), 0);
     }
 }

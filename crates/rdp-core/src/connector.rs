@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ironrdp_connector::connection_activation::ConnectionActivationState;
 use ironrdp_connector::{
@@ -11,7 +11,9 @@ use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_echo::client::EchoClient;
 use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
-use ironrdp_egfx::decode::{H264Decoder, OpenH264Decoder};
+use ironrdp_egfx::decode::{
+    DecodedFrame, DecoderResult, H264Decoder, OpenH264Decoder, Yuv420Frame,
+};
 use ironrdp_egfx::pdu::{
     CapabilitiesV8Flags, CapabilitiesV81Flags, CapabilitySet as EgfxCapabilitySet,
 };
@@ -76,9 +78,50 @@ impl GraphicsPipelineHandler for AerEgfxHandler {
     }
 }
 
-fn create_openh264_decoder() -> Option<Box<dyn H264Decoder>> {
+/// Wraps OpenH264 to time decodes and to choose the color conversion path.
+///
+/// When a decoder reports YUV 4:2:0 support, `ironrdp-egfx` converts every AVC420 picture to
+/// RGBA one pixel at a time in scalar code. Only AVC444 needs those planes, so AVC420-only
+/// modes report no support and get OpenH264's SIMD conversion instead.
+struct AerH264Decoder {
+    inner: OpenH264Decoder,
+    yuv420: bool,
+}
+
+impl H264Decoder for AerH264Decoder {
+    fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+        let started = Instant::now();
+        let frame = self.inner.decode(data);
+        crate::stats::record_h264_decode(started.elapsed());
+        frame
+    }
+
+    fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
+        let started = Instant::now();
+        let picture = self.inner.decode_yuv420(data);
+        crate::stats::record_h264_decode(started.elapsed());
+        picture
+    }
+
+    fn supports_yuv420(&self) -> bool {
+        self.yuv420
+    }
+
+    fn wait_until_ready(&mut self) -> bool {
+        self.inner.wait_until_ready()
+    }
+
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+}
+
+fn create_h264_decoder(bandwidth_mode: BandwidthMode) -> Option<Box<dyn H264Decoder>> {
     match OpenH264Decoder::new() {
-        Ok(dec) => Some(Box::new(dec)),
+        Ok(inner) => Some(Box::new(AerH264Decoder {
+            inner,
+            yuv420: matches!(bandwidth_mode, BandwidthMode::HighQuality),
+        })),
         Err(err) => {
             warn!(error = %err, "failed to initialize bundled OpenH264 decoder");
             None
@@ -89,7 +132,7 @@ fn create_openh264_decoder() -> Option<Box<dyn H264Decoder>> {
 pub fn build_egfx_client(bandwidth_mode: BandwidthMode) -> GraphicsPipelineClient {
     GraphicsPipelineClient::new(
         Box::new(AerEgfxHandler { bandwidth_mode }),
-        create_openh264_decoder(),
+        create_h264_decoder(bandwidth_mode),
     )
 }
 

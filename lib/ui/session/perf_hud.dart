@@ -71,6 +71,9 @@ class _PerfHudState extends State<PerfHud> {
             '码率 ${mbps.toStringAsFixed(1)} Mbps',
         '解码 平均 ${average(SessionStatsSample.pduProcessUsTotal, SessionStatsSample.pdus)}'
             ' · 最大 ${ms(sample[SessionStatsSample.pduProcessUsMax])} ms',
+        'H.264 平均 ${average(SessionStatsSample.h264UsTotal, SessionStatsSample.h264Decodes)}'
+            ' · 最大 ${ms(sample[SessionStatsSample.h264UsMax])} ms'
+            ' · ${rate(SessionStatsSample.h264Decodes)}/s',
         '呈现 平均 ${average(SessionStatsSample.presentUsTotal, SessionStatsSample.framesPresented)}'
             ' · 最大 ${ms(sample[SessionStatsSample.presentUsMax])} ms',
       ];

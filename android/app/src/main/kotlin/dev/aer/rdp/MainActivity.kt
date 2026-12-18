@@ -19,7 +19,7 @@ import io.flutter.view.TextureRegistry
 import kotlin.math.abs
 
 // Must match `rdp_core::stats::stat::COUNT`.
-private const val STAT_COUNT = 9
+private const val STAT_COUNT = 12
 
 class MainActivity : FlutterActivity() {
     private val audioChannelName = "dev.aer.rdp/audio"

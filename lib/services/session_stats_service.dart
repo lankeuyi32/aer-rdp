@@ -17,7 +17,10 @@ class SessionStatsSample {
   static const int presentUsTotal = 6;
   static const int presentUsMax = 7;
   static const int framesDropped = 8;
-  static const int count = 9;
+  static const int h264Decodes = 9;
+  static const int h264UsTotal = 10;
+  static const int h264UsMax = 11;
+  static const int count = 12;
 
   final List<int> values;
   final Duration at;
