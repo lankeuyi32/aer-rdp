@@ -1049,7 +1049,13 @@ mod tests {
         }
 
         impl FramePresentSink for TestSink {
-            fn present_rgba(&self, width: u16, height: u16, rgba: &[u8]) -> bool {
+            fn present_rgba(
+                &self,
+                width: u16,
+                height: u16,
+                rgba: &[u8],
+                _dirty: &[DirtyRect],
+            ) -> bool {
                 let published = self
                     .framebuffer
                     .try_write()
@@ -1136,7 +1142,13 @@ mod tests {
         }
 
         impl FramePresentSink for RetainingSink {
-            fn present_rgba(&self, width: u16, height: u16, rgba: &[u8]) -> bool {
+            fn present_rgba(
+                &self,
+                width: u16,
+                height: u16,
+                rgba: &[u8],
+                _dirty: &[DirtyRect],
+            ) -> bool {
                 if !self.succeeds.load(Ordering::Relaxed) {
                     return false;
                 }

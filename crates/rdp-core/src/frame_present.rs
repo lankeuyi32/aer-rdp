@@ -6,7 +6,11 @@ use crate::framebuffer::{DirtyRect, Framebuffer, PublishedFramebuffer};
 /// Presents a complete, tightly packed RGBA8888 frame.
 pub trait FramePresentSink: Send + Sync {
     /// Returns whether the frame was presented directly (or accepted for async presentation).
-    fn present_rgba(&self, width: u16, height: u16, rgba: &[u8]) -> bool;
+    ///
+    /// `dirty` lists the regions changed since the previous frame passed to this sink. A sink
+    /// that keeps its own copy may update only those, but must take the whole frame when it has
+    /// no copy of the previous one or the size changed.
+    fn present_rgba(&self, width: u16, height: u16, rgba: &[u8], dirty: &[DirtyRect]) -> bool;
 
     /// Returns true when the sink retains its own copy of the latest presented frame,
     /// allowing `ActiveFramebuffer` to skip redundant copies into `PublishedFramebuffer`.
@@ -157,7 +161,7 @@ impl ActiveFramebuffer {
                     .expect("framebuffer lock")
                     .note_direct_frame(w, h)
             };
-            if sink.present_rgba(w, h, decoded.data()) {
+            if sink.present_rgba(w, h, decoded.data(), dirty) {
                 return (full, true);
             }
             // Sink rejected/failed; fall back to publishing a complete frame.
@@ -175,7 +179,7 @@ impl ActiveFramebuffer {
             .expect("framebuffer lock")
             .publish_from(decoded, dirty);
         let presented = sink.is_some_and(|sink| {
-            sink.present_rgba(decoded.width(), decoded.height(), decoded.data())
+            sink.present_rgba(decoded.width(), decoded.height(), decoded.data(), dirty)
         });
         (full, presented)
     }
