@@ -1937,12 +1937,10 @@ impl GraphicsPipelineClient {
         self.handler.on_frame_complete(frame_id);
 
         // Per [3.3.5.12]: client MUST send FrameAcknowledge after EndFrame.
-        // With Unavailable, Windows caps unacknowledged frames and skips frames as
-        // "insufficient client resources" during large updates such as window drags,
-        // even when the client keeps up. Suspend asks the server to stop waiting for
-        // acknowledgements, as FreeRDP does when frame acknowledgement is disabled.
+        // QueueDepth counts queued bytes, not decoded/queued frames. This client
+        // does not measure queued bytes, so report Unavailable (not Suspend).
         let ack = GfxPdu::FrameAcknowledge(FrameAcknowledgePdu {
-            queue_depth: QueueDepth::Suspend,
+            queue_depth: QueueDepth::Unavailable,
             frame_id,
             total_frames_decoded: self.total_frames_decoded,
         });
@@ -3791,6 +3789,6 @@ mod tests {
         };
         assert_eq!(ack.frame_id, 7);
         assert_eq!(ack.total_frames_decoded, 4);
-        assert_eq!(ack.queue_depth, QueueDepth::Suspend);
+        assert_eq!(ack.queue_depth, QueueDepth::Unavailable);
     }
 }
