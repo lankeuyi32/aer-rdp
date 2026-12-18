@@ -50,18 +50,29 @@ jobs:
         env:
           AER_RDP_PREVIEW: 'true'
           ANDROID_KEY_ALIAS: preview
+          PREVIEW_KEYSTORE_BASE64: ${{ secrets.PREVIEW_KEYSTORE_BASE64 }}
+          PREVIEW_KEYSTORE_PASSWORD: ${{ secrets.PREVIEW_KEYSTORE_PASSWORD }}
         run: |
           set -euo pipefail
+          umask 077
           signing_dir="$(mktemp -d)"
           export ANDROID_KEYSTORE_PATH="$signing_dir/preview.p12"
           trap 'rm -rf -- "$signing_dir"' EXIT
-          ANDROID_KEYSTORE_PASSWORD="$(openssl rand -hex 32)"
-          echo "::add-mask::$ANDROID_KEYSTORE_PASSWORD"
+          if [[ -n "$PREVIEW_KEYSTORE_BASE64" && -n "$PREVIEW_KEYSTORE_PASSWORD" ]]; then
+            # A stable key lets each preview install over the previous one and keep its data.
+            printf '%s' "$PREVIEW_KEYSTORE_BASE64" | tr -d '\r\n' | base64 --decode > "$ANDROID_KEYSTORE_PATH"
+            ANDROID_KEYSTORE_PASSWORD="$PREVIEW_KEYSTORE_PASSWORD"
+          else
+            echo "::warning::No preview signing secrets; using a throwaway key, so this APK cannot update an earlier preview."
+            ANDROID_KEYSTORE_PASSWORD="$(openssl rand -hex 32)"
+            echo "::add-mask::$ANDROID_KEYSTORE_PASSWORD"
+            keytool -genkeypair -storetype PKCS12 -keystore "$ANDROID_KEYSTORE_PATH" \
+              -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 365 -dname "CN=Aer RDP Preview"
+          fi
+          unset PREVIEW_KEYSTORE_BASE64 PREVIEW_KEYSTORE_PASSWORD
           export ANDROID_KEYSTORE_PASSWORD
           export ANDROID_KEY_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
-          keytool -genkeypair -storetype PKCS12 -keystore "$ANDROID_KEYSTORE_PATH" \
-            -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" \
-            -keyalg RSA -keysize 2048 -validity 365 -dname "CN=Aer RDP Preview"
           version="$(awk '/^version:/ {print $2}' pubspec.yaml)"
           build_name="${version%+*}-preview.${GITHUB_RUN_NUMBER}"
           flutter build apk --release --target-platform android-arm64,android-x64 \
