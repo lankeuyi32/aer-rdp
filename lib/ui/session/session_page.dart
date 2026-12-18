@@ -16,9 +16,11 @@ import '../../services/ime_visibility_service.dart';
 import '../../services/rdp_session_client.dart';
 import '../../services/rust_rdp_session_client.dart';
 import '../../services/scancode_mapper.dart';
+import '../../services/session_stats_service.dart';
 import '../aer_keys.dart';
 import 'auth_prompt_dialog.dart';
 import 'cert_trust_dialog.dart';
+import 'perf_hud.dart';
 import 'session_canvas.dart';
 import 'special_key_bar.dart';
 import 'viewport_controller.dart';
@@ -95,6 +97,7 @@ class _SessionPageState extends State<SessionPage>
   bool _nativeImeSeenSinceOpen = false;
   FlutterView? _flutterView;
   bool _shortcutTrayExpanded = false;
+  bool _perfHudVisible = false;
   DateTime? _lastBackPressAt;
 
   String? _hudBannerText;
@@ -1169,8 +1172,23 @@ class _SessionPageState extends State<SessionPage>
                         });
                       },
                       onDisconnect: () => unawaited(_disconnect()),
+                      statsVisible: _perfHudVisible,
+                      onToggleStats: SessionStatsService.isSupported
+                          ? () => setState(
+                              () => _perfHudVisible = !_perfHudVisible,
+                            )
+                          : null,
                     ),
                   ),
+                  if (_perfHudVisible)
+                    Positioned(
+                      top: safePadding.top + 8,
+                      left: safePadding.left + 8,
+                      child: PerfHud(
+                        remoteWidth: _viewportController.remoteWidth,
+                        remoteHeight: _viewportController.remoteHeight,
+                      ),
+                    ),
                 ],
               );
             },

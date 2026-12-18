@@ -343,6 +343,7 @@ fn flush_staged_frame(
         return;
     }
 
+    crate::stats::record_frame_published();
     let (full, presented_directly) = published_fb.publish(decode_fb, staged.dirty.as_slice());
     staged.last_frame_presented_directly = presented_directly;
     if std::mem::take(&mut staged.announce_resize) {
@@ -454,6 +455,7 @@ async fn run_session_task(
     .build();
 
     let session_start = Instant::now();
+    crate::stats::reset_session_stats();
     let _ = event_tx.send(SessionEvent::SessionStateChanged(SessionState::Active {
         width: cur_width,
         height: cur_height,
@@ -570,9 +572,11 @@ async fn run_session_task(
                                 false,
                             );
                         }
+                        let process_started = Instant::now();
                         let outputs = active_stage.process(
                             decode_fb.image_mut(), action, &frame, framed.last_read_at(),
                         );
+                        crate::stats::record_pdu(frame.len(), process_started.elapsed());
 
                         if let Some((new_w, new_h)) = decode_fb.sync_dimensions_from_image() {
                             cur_width = new_w;

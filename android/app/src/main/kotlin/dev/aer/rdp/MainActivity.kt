@@ -18,6 +18,9 @@ import io.flutter.plugin.common.StandardMethodCodec
 import io.flutter.view.TextureRegistry
 import kotlin.math.abs
 
+// Must match `rdp_core::stats::stat::COUNT`.
+private const val STAT_COUNT = 9
+
 class MainActivity : FlutterActivity() {
     private val audioChannelName = "dev.aer.rdp/audio"
     private val displayChannelName = "dev.aer.rdp/display"
@@ -149,6 +152,13 @@ class MainActivity : FlutterActivity() {
                 }
             }
         }
+        MethodChannel(messenger, "dev.aer.rdp/stats").setMethodCallHandler { call, result ->
+            when (call.method) {
+                "read" -> result.success(readStats())
+                else -> result.notImplemented()
+            }
+        }
+
         // Floating and split IMEs report no bottom inset, so track visibility directly.
         ViewCompat.setOnApplyWindowInsetsListener(window.decorView) { view, insets ->
             val visible = insets.isVisible(WindowInsetsCompat.Type.ime())
@@ -220,6 +230,18 @@ class MainActivity : FlutterActivity() {
     private fun currentImeVisible(): Boolean =
         ViewCompat.getRootWindowInsets(window.decorView)
             ?.isVisible(WindowInsetsCompat.Type.ime()) ?: false
+
+    private fun readStats(): List<Long>? {
+        if (!videoLibraryLoaded) return null
+        return try {
+            List(STAT_COUNT) { nativeReadStat(it) }
+        } catch (error: UnsatisfiedLinkError) {
+            Log.w("AerRdp", "RDP stats unavailable", error)
+            null
+        }
+    }
+
+    private external fun nativeReadStat(id: Int): Long
 
     private external fun nativeAttachSurface(surface: Surface, width: Int, height: Int): Boolean
     private external fun nativeDetachSurface()

@@ -22,6 +22,8 @@ class SpecialKeyBar extends StatelessWidget {
     this.bottomSafeInset = 0.0,
     this.layout,
     this.onDisconnect,
+    this.statsVisible = false,
+    this.onToggleStats,
   });
 
   static const double singleRowHeight = 42.0;
@@ -59,6 +61,8 @@ class SpecialKeyBar extends StatelessWidget {
   final VoidCallback? onToggleExpanded;
   final double bottomSafeInset;
   final ShortcutLayout? layout;
+  final bool statsVisible;
+  final VoidCallback? onToggleStats;
   final VoidCallback? onDisconnect;
 
   void _sendShortcut(ShortcutItem item) {
@@ -120,6 +124,52 @@ class SpecialKeyBar extends StatelessWidget {
       child: Row(
         mainAxisAlignment: MainAxisAlignment.end,
         children: [
+          if (onToggleStats case final toggleStats?) ...[
+            Tooltip(
+              message: statsVisible ? '隐藏性能数据' : '显示性能数据',
+              child: InkWell(
+                key: AerKeys.specialKeyBarStatsToggle,
+                borderRadius: BorderRadius.circular(16),
+                onTap: toggleStats,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: statsVisible
+                        ? colors.primaryContainer
+                        : colors.surfaceContainerHighest,
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.speed,
+                        size: 16,
+                        color: statsVisible
+                            ? colors.onPrimaryContainer
+                            : colors.onSurfaceVariant,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        '性能',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: statsVisible
+                              ? colors.onPrimaryContainer
+                              : colors.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+          ],
           Tooltip(
             message: '断开连接',
             child: InkWell(

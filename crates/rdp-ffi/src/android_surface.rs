@@ -3,7 +3,9 @@ use std::mem::{MaybeUninit, offset_of, size_of};
 use std::ptr;
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread;
+use std::time::Instant;
 
+use rdp_core::stats::{record_frame_dropped, record_frame_presented, session_stat};
 use rdp_core::{
     FramePresentSink, active_session_id, latest_published_frame, set_global_frame_present_sink,
 };
@@ -245,7 +247,9 @@ impl AndroidSurfaceSink {
                     .ok()
                     .is_some_and(|q| q.has_window && q.generation == frame.generation);
                 if still_current && let Some(w) = window.as_mut() {
-                    let _ = w.present_rgba(frame.width, frame.height, &frame.rgba);
+                    let started = Instant::now();
+                    let presented = w.present_rgba(frame.width, frame.height, &frame.rgba);
+                    record_frame_presented(started.elapsed(), presented);
                 }
             }
 
@@ -295,6 +299,9 @@ impl AndroidSurfaceSink {
             q.staging_dirty = false;
             q.redraw_requested = false;
             q.last_presented = None;
+        }
+        if q.staging_dirty {
+            record_frame_dropped();
         }
 
         let mut buf = q
@@ -516,4 +523,16 @@ pub unsafe extern "C" fn Java_dev_aer_rdp_MainActivity_nativeDetachSurface(
     if let Ok(mut current) = SURFACE_SINK.window.lock() {
         *current = None;
     }
+}
+
+/// Reads one performance counter for the in-app overlay; see `rdp_core::stats::stat`.
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_dev_aer_rdp_MainActivity_nativeReadStat(
+    _env: *mut c_void,
+    _obj: *mut c_void,
+    id: i32,
+) -> i64 {
+    u32::try_from(id)
+        .map(|id| i64::try_from(session_stat(id)).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }

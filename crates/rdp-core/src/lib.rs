@@ -7,6 +7,7 @@ pub mod framebuffer;
 pub mod input;
 pub mod rdpsnd;
 pub mod session;
+pub mod stats;
 pub mod tls;
 pub mod types;
 
