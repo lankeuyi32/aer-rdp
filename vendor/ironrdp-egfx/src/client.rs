@@ -1238,14 +1238,11 @@ impl GraphicsPipelineClient {
             return Ok(());
         };
 
-        // A decoder returning YUV planes is converted with the transform MS-RDPEGFX
-        // specifies, whatever matrix it would convert with itself.
-        let frame = if decoder.supports_yuv420() {
-            decoder.decode_yuv420(stream.data).map(|picture| picture.to_rgba())
-        } else {
-            decoder.decode(stream.data)
-        }
-        .map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
+        // AVC420 converts directly to RGBA with the decoder's own BT.709 full-range path
+        // (SIMD in OpenH264), matching MS-RDPEGFX 3.3.8.3.1.
+        let frame = decoder
+            .decode(stream.data)
+            .map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
 
         // MS-RDPEGFX 2.2.1.4.1: RDPGFX_RECT16 right/bottom are exclusive (one-past-end),
         // so dimensions are right-left / bottom-top despite the parsed type's name.

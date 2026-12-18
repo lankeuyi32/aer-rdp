@@ -15,7 +15,8 @@ use ironrdp_egfx::decode::{
     DecodedFrame, DecoderResult, H264Decoder, OpenH264Decoder, Yuv420Frame,
 };
 use ironrdp_egfx::pdu::{
-    CapabilitiesV8Flags, CapabilitiesV81Flags, CapabilitySet as EgfxCapabilitySet, Codec1Type,
+    CapabilitiesV8Flags, CapabilitiesV81Flags, CapabilitiesV10Flags, CapabilitiesV103Flags,
+    CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet as EgfxCapabilitySet, Codec1Type,
 };
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
 use ironrdp_pdu::nego::{FailureCode, SecurityProtocol};
@@ -51,30 +52,42 @@ impl NetworkClient for NoopNetworkClient {
     }
 }
 
-struct AerEgfxHandler {
-    bandwidth_mode: BandwidthMode,
-}
+struct AerEgfxHandler;
 
 impl GraphicsPipelineHandler for AerEgfxHandler {
     fn capabilities(&self) -> Vec<EgfxCapabilitySet> {
-        match self.bandwidth_mode {
-            // HighQuality advertises full V10.7..V8 (AVC444 4:4:4 chroma + AVC420 + Progressive).
-            BandwidthMode::HighQuality => {
-                struct DefaultCaps;
-                impl GraphicsPipelineHandler for DefaultCaps {}
-                DefaultCaps.capabilities()
-            }
-            // Balanced & LowBandwidth advertise single-stream H.264 AVC420 (V8.1) + V8 fallback,
-            // halving mobile H.264 decode work & bitrate at high-DPI phone resolutions.
-            BandwidthMode::Balanced | BandwidthMode::LowBandwidth => vec![
-                EgfxCapabilitySet::V8_1 {
-                    flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE,
-                },
-                EgfxCapabilitySet::V8 {
-                    flags: CapabilitiesV8Flags::SMALL_CACHE,
-                },
-            ],
-        }
+        // Every bandwidth mode advertises V10.7..V10.3 with AVC_THIN_CLIENT so the server
+        // selects full-screen H.264, then falls back through V10.2..V8.1 (AVC420) and V8.
+        vec![
+            EgfxCapabilitySet::V10_7 {
+                flags: CapabilitiesV107Flags::SMALL_CACHE | CapabilitiesV107Flags::AVC_THIN_CLIENT,
+            },
+            EgfxCapabilitySet::V10_6 {
+                flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_THIN_CLIENT,
+            },
+            EgfxCapabilitySet::V10_5 {
+                flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_THIN_CLIENT,
+            },
+            EgfxCapabilitySet::V10_4 {
+                flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_THIN_CLIENT,
+            },
+            EgfxCapabilitySet::V10_3 {
+                flags: CapabilitiesV103Flags::AVC_THIN_CLIENT,
+            },
+            EgfxCapabilitySet::V10_2 {
+                flags: CapabilitiesV10Flags::SMALL_CACHE,
+            },
+            EgfxCapabilitySet::V10_1,
+            EgfxCapabilitySet::V10 {
+                flags: CapabilitiesV10Flags::SMALL_CACHE,
+            },
+            EgfxCapabilitySet::V8_1 {
+                flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE,
+            },
+            EgfxCapabilitySet::V8 {
+                flags: CapabilitiesV8Flags::SMALL_CACHE,
+            },
+        ]
     }
 
     fn on_capabilities_confirmed(&mut self, caps: &EgfxCapabilitySet) {
@@ -112,14 +125,12 @@ impl GraphicsPipelineHandler for AerEgfxHandler {
     }
 }
 
-/// Wraps OpenH264 to time decodes and to choose the color conversion path.
+/// Wraps OpenH264 to time decodes.
 ///
-/// When a decoder reports YUV 4:2:0 support, `ironrdp-egfx` converts every AVC420 picture to
-/// RGBA one pixel at a time in scalar code. Only AVC444 needs those planes, so AVC420-only
-/// modes report no support and get OpenH264's SIMD conversion instead.
+/// Reports YUV 4:2:0 support so `ironrdp-egfx` keeps the V10.x capability sets and can decode
+/// AVC444; AVC420 is decoded directly through OpenH264's SIMD BT.709 full-range path.
 struct AerH264Decoder {
     inner: OpenH264Decoder,
-    yuv420: bool,
 }
 
 impl H264Decoder for AerH264Decoder {
@@ -138,7 +149,7 @@ impl H264Decoder for AerH264Decoder {
     }
 
     fn supports_yuv420(&self) -> bool {
-        self.yuv420
+        true
     }
 
     fn wait_until_ready(&mut self) -> bool {
@@ -150,12 +161,9 @@ impl H264Decoder for AerH264Decoder {
     }
 }
 
-fn create_h264_decoder(bandwidth_mode: BandwidthMode) -> Option<Box<dyn H264Decoder>> {
+fn create_h264_decoder() -> Option<Box<dyn H264Decoder>> {
     match OpenH264Decoder::new() {
-        Ok(inner) => Some(Box::new(AerH264Decoder {
-            inner,
-            yuv420: matches!(bandwidth_mode, BandwidthMode::HighQuality),
-        })),
+        Ok(inner) => Some(Box::new(AerH264Decoder { inner })),
         Err(err) => {
             warn!(error = %err, "failed to initialize bundled OpenH264 decoder");
             None
@@ -163,11 +171,8 @@ fn create_h264_decoder(bandwidth_mode: BandwidthMode) -> Option<Box<dyn H264Deco
     }
 }
 
-pub fn build_egfx_client(bandwidth_mode: BandwidthMode) -> GraphicsPipelineClient {
-    GraphicsPipelineClient::new(
-        Box::new(AerEgfxHandler { bandwidth_mode }),
-        create_h264_decoder(bandwidth_mode),
-    )
+pub fn build_egfx_client(_bandwidth_mode: BandwidthMode) -> GraphicsPipelineClient {
+    GraphicsPipelineClient::new(Box::new(AerEgfxHandler), create_h264_decoder())
 }
 
 fn build_session_drdynvc(bandwidth_mode: BandwidthMode) -> DrdynvcClient {
@@ -632,23 +637,27 @@ mod tests {
                 .performance_flags
                 .contains(PerformanceFlags::ENABLE_DESKTOP_COMPOSITION)
         );
-        let hq_caps = AerEgfxHandler {
-            bandwidth_mode: BandwidthMode::HighQuality,
-        }
-        .capabilities();
+        // All bandwidth modes share the same capability set.
+        let caps = AerEgfxHandler.capabilities();
         assert!(
-            hq_caps.iter().any(|c| matches!(c, EgfxCapabilitySet::V10_7 { .. })),
-            "HighQuality must advertise V10_7 AVC444 capability"
+            caps.iter().any(|c| matches!(
+                c,
+                EgfxCapabilitySet::V10_7 { flags }
+                    if flags.contains(CapabilitiesV107Flags::AVC_THIN_CLIENT)
+            )),
+            "HighQuality, Balanced, and LowBandwidth must advertise V10_7 + AVC_THIN_CLIENT"
         );
-
-        let bal_caps = AerEgfxHandler {
-            bandwidth_mode: BandwidthMode::Balanced,
-        }
-        .capabilities();
         assert!(
-            bal_caps.iter().any(|c| matches!(c, EgfxCapabilitySet::V8_1 { .. }))
-                && !bal_caps.iter().any(|c| matches!(c, EgfxCapabilitySet::V10_7 { .. })),
-            "Balanced must advertise single-stream AVC420 V8_1 capability"
+            caps.iter().any(|c| matches!(
+                c,
+                EgfxCapabilitySet::V10_3 { flags }
+                    if flags.contains(CapabilitiesV103Flags::AVC_THIN_CLIENT)
+            )),
+            "HighQuality, Balanced, and LowBandwidth must advertise V10_3 + AVC_THIN_CLIENT"
+        );
+        assert!(
+            caps.iter().any(|c| matches!(c, EgfxCapabilitySet::V8_1 { .. })),
+            "All bandwidth modes must retain the V8_1 AVC420 fallback"
         );
 
         let cfg_low = build_connector_config(
