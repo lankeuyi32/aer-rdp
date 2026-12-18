@@ -576,7 +576,11 @@ async fn run_session_task(
                         let outputs = active_stage.process(
                             decode_fb.image_mut(), action, &frame, framed.last_read_at(),
                         );
-                        crate::stats::record_pdu(frame.len(), process_started.elapsed());
+                        crate::stats::record_pdu(
+                            frame.len(),
+                            process_started.elapsed(),
+                            action == Action::FastPath,
+                        );
 
                         if let Some((new_w, new_h)) = decode_fb.sync_dimensions_from_image() {
                             cur_width = new_w;

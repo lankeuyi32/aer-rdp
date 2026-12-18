@@ -62,6 +62,12 @@ class _PerfHudState extends State<PerfHud> {
     }
 
     final mbps = delta(SessionStatsSample.bytesReceived) * 8 / seconds / 1e6;
+    final legacyMbps =
+        delta(SessionStatsSample.fastPathBytes) * 8 / seconds / 1e6;
+    final version = sample[SessionStatsSample.egfxVersion];
+    final graphics = version == 0
+        ? '未启用 EGFX'
+        : 'RDP ${version ~/ 10}.${version % 10}';
     setState(() {
       _lines = [
         '桌面 ${widget.remoteWidth}×${widget.remoteHeight}',
@@ -74,6 +80,14 @@ class _PerfHudState extends State<PerfHud> {
         'H.264 平均 ${average(SessionStatsSample.h264UsTotal, SessionStatsSample.h264Decodes)}'
             ' · 最大 ${ms(sample[SessionStatsSample.h264UsMax])} ms'
             ' · ${rate(SessionStatsSample.h264Decodes)}/s',
+        '图形 $graphics · 帧 ${rate(SessionStatsSample.egfxFrames)}/s'
+            ' · 旧通道 ${legacyMbps.toStringAsFixed(1)} Mbps',
+        '编码/s AVC420 ${rate(SessionStatsSample.updatesAvc420)}'
+            ' · AVC444 ${rate(SessionStatsSample.updatesAvc444)}'
+            ' · Clear ${rate(SessionStatsSample.updatesClearCodec)}',
+        '　　　 Planar ${rate(SessionStatsSample.updatesPlanar)}'
+            ' · RFX ${rate(SessionStatsSample.updatesRemoteFx)}'
+            ' · 渐进 ${rate(SessionStatsSample.updatesProgressive)}',
         '呈现 平均 ${average(SessionStatsSample.presentUsTotal, SessionStatsSample.framesPresented)}'
             ' · 最大 ${ms(sample[SessionStatsSample.presentUsMax])} ms',
       ];

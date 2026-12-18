@@ -20,7 +20,16 @@ class SessionStatsSample {
   static const int h264Decodes = 9;
   static const int h264UsTotal = 10;
   static const int h264UsMax = 11;
-  static const int count = 12;
+  static const int egfxVersion = 12;
+  static const int egfxFrames = 13;
+  static const int updatesAvc420 = 14;
+  static const int updatesAvc444 = 15;
+  static const int updatesClearCodec = 16;
+  static const int updatesPlanar = 17;
+  static const int updatesRemoteFx = 18;
+  static const int updatesProgressive = 19;
+  static const int fastPathBytes = 20;
+  static const int count = 21;
 
   final List<int> values;
   final Duration at;

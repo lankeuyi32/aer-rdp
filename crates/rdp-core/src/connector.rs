@@ -10,12 +10,12 @@ use ironrdp_connector::{
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_echo::client::EchoClient;
-use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
+use ironrdp_egfx::client::{BitmapUpdate, GraphicsPipelineClient, GraphicsPipelineHandler};
 use ironrdp_egfx::decode::{
     DecodedFrame, DecoderResult, H264Decoder, OpenH264Decoder, Yuv420Frame,
 };
 use ironrdp_egfx::pdu::{
-    CapabilitiesV8Flags, CapabilitiesV81Flags, CapabilitySet as EgfxCapabilitySet,
+    CapabilitiesV8Flags, CapabilitiesV81Flags, CapabilitySet as EgfxCapabilitySet, Codec1Type,
 };
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
 use ironrdp_pdu::nego::{FailureCode, SecurityProtocol};
@@ -75,6 +75,40 @@ impl GraphicsPipelineHandler for AerEgfxHandler {
                 },
             ],
         }
+    }
+
+    fn on_capabilities_confirmed(&mut self, caps: &EgfxCapabilitySet) {
+        let version = match caps {
+            EgfxCapabilitySet::V8 { .. } => 80,
+            EgfxCapabilitySet::V8_1 { .. } => 81,
+            EgfxCapabilitySet::V10 { .. } => 100,
+            EgfxCapabilitySet::V10_1 => 101,
+            EgfxCapabilitySet::V10_2 { .. } => 102,
+            EgfxCapabilitySet::V10_3 { .. } => 103,
+            EgfxCapabilitySet::V10_4 { .. } => 104,
+            EgfxCapabilitySet::V10_5 { .. } => 105,
+            EgfxCapabilitySet::V10_6 { .. } | EgfxCapabilitySet::V10_6Err { .. } => 106,
+            EgfxCapabilitySet::V10_7 { .. } => 107,
+        };
+        info!(version, "EGFX capabilities confirmed");
+        crate::stats::record_egfx_version(version);
+    }
+
+    fn on_bitmap_updated(&mut self, update: &BitmapUpdate) {
+        use crate::stats::stat;
+        crate::stats::record_egfx_update(match update.codec_id {
+            Codec1Type::Avc420 => stat::UPDATES_AVC420,
+            Codec1Type::Avc444 | Codec1Type::Avc444v2 => stat::UPDATES_AVC444,
+            Codec1Type::ClearCodec => stat::UPDATES_CLEARCODEC,
+            Codec1Type::Planar => stat::UPDATES_PLANAR,
+            Codec1Type::RemoteFx => stat::UPDATES_REMOTEFX,
+            Codec1Type::Uncompressed => stat::UPDATES_PROGRESSIVE,
+            Codec1Type::Alpha => return,
+        });
+    }
+
+    fn on_frame_complete(&mut self, _frame_id: u32) {
+        crate::stats::record_egfx_frame();
     }
 }
 

@@ -16,7 +16,19 @@ pub mod stat {
     pub const H264_DECODES: u32 = 9;
     pub const H264_US_TOTAL: u32 = 10;
     pub const H264_US_MAX: u32 = 11;
-    pub const COUNT: u32 = 12;
+    /// Confirmed EGFX capability version as `major * 10 + minor`; 0 when EGFX is not in use.
+    pub const EGFX_VERSION: u32 = 12;
+    pub const EGFX_FRAMES: u32 = 13;
+    pub const UPDATES_AVC420: u32 = 14;
+    pub const UPDATES_AVC444: u32 = 15;
+    pub const UPDATES_CLEARCODEC: u32 = 16;
+    pub const UPDATES_PLANAR: u32 = 17;
+    pub const UPDATES_REMOTEFX: u32 = 18;
+    /// RemoteFX Progressive tiles and uncompressed updates, which `ironrdp-egfx` reports alike.
+    pub const UPDATES_PROGRESSIVE: u32 = 19;
+    /// Bytes of non-EGFX (fast-path bitmap and surface command) graphics traffic.
+    pub const FASTPATH_BYTES: u32 = 20;
+    pub const COUNT: u32 = 21;
 }
 
 struct SessionStats {
@@ -45,9 +57,12 @@ pub(crate) fn reset_session_stats() {
     }
 }
 
-pub(crate) fn record_pdu(bytes: usize, process_time: Duration) {
+pub(crate) fn record_pdu(bytes: usize, process_time: Duration, fastpath: bool) {
     let us = micros(process_time);
     add(stat::BYTES_RECEIVED, bytes as u64);
+    if fastpath {
+        add(stat::FASTPATH_BYTES, bytes as u64);
+    }
     add(stat::PDUS, 1);
     add(stat::PDU_PROCESS_US_TOTAL, us);
     max(stat::PDU_PROCESS_US_MAX, us);
@@ -58,6 +73,21 @@ pub(crate) fn record_h264_decode(decode_time: Duration) {
     add(stat::H264_DECODES, 1);
     add(stat::H264_US_TOTAL, us);
     max(stat::H264_US_MAX, us);
+}
+
+pub(crate) fn record_egfx_version(version: u64) {
+    STATS.values[stat::EGFX_VERSION as usize].store(version, Ordering::Relaxed);
+}
+
+pub(crate) fn record_egfx_frame() {
+    add(stat::EGFX_FRAMES, 1);
+}
+
+/// Counts one decoded EGFX update; `kind` is one of the `stat::UPDATES_*` ids.
+pub(crate) fn record_egfx_update(kind: u32) {
+    if (stat::UPDATES_AVC420..=stat::UPDATES_PROGRESSIVE).contains(&kind) {
+        add(kind, 1);
+    }
 }
 
 pub(crate) fn record_frame_published() {
@@ -99,8 +129,12 @@ mod tests {
     #[test]
     fn counters_accumulate_and_max_resets_on_read() {
         reset_session_stats();
-        record_pdu(100, Duration::from_micros(300));
-        record_pdu(50, Duration::from_micros(900));
+        record_pdu(100, Duration::from_micros(300), true);
+        record_pdu(50, Duration::from_micros(900), false);
+        record_egfx_version(107);
+        record_egfx_frame();
+        record_egfx_update(stat::UPDATES_AVC420);
+        record_egfx_update(stat::FASTPATH_BYTES);
         record_frame_published();
         record_frame_presented(Duration::from_micros(200), true);
         record_frame_presented(Duration::from_micros(50), false);
@@ -121,6 +155,10 @@ mod tests {
         assert_eq!(session_stat(stat::H264_US_TOTAL), 700);
         assert_eq!(session_stat(stat::H264_US_MAX), 700);
         assert_eq!(session_stat(stat::H264_US_MAX), 0);
+        assert_eq!(session_stat(stat::FASTPATH_BYTES), 100);
+        assert_eq!(session_stat(stat::EGFX_VERSION), 107);
+        assert_eq!(session_stat(stat::EGFX_FRAMES), 1);
+        assert_eq!(session_stat(stat::UPDATES_AVC420), 1);
         assert_eq!(session_stat(stat::COUNT), 0);
     }
 }
