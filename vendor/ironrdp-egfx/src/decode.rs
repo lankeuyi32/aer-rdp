@@ -549,3 +549,8 @@ mod openh264_impl {
 
 #[cfg(feature = "openh264")]
 pub use openh264_impl::OpenH264Decoder;
+
+#[cfg(all(target_os = "android", feature = "openh264"))]
+pub use crate::mediacodec::AndroidMediaCodecDecoder;
+#[cfg(feature = "openh264")]
+pub use crate::media_pixels::is_fatal_decode_error;

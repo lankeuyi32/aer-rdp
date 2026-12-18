@@ -12,7 +12,7 @@ use ironrdp_svc::SvcProcessorMessages;
 use ironrdp_tokio::FramedWrite;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Notify, mpsc};
-use tracing::{debug, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::audio::AudioJitterBuffer;
 use crate::connector::{ConnectedSession, connect_and_activate, run_deactivation_reactivation};
@@ -664,6 +664,9 @@ async fn run_session_task(
                                 }
                                 ActiveStageOutput::DeactivateAll => {
                                     do_deactivate = true;
+                                }
+                                ActiveStageOutput::AutoDetect(req) => {
+                                    info!(?req, "RDP network characteristics auto-detect result");
                                 }
                                 ActiveStageOutput::Terminate(reason) => {
                                     terminate_reason = Some(reason.description());

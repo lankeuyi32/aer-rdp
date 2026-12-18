@@ -53,7 +53,8 @@ ironrdp-tokio = "0.12"
 ironrdp-tls = { version = "0.3", default-features = false, features = ["rustls-ring"] }
 
 # Upstream 0.11.0 with Progressive tiles reconstructed across CPU cores.
-# Upstream 0.5.0 with AVC420 using the decoder's direct SIMD RGBA path.
+# Upstream 0.5.0 with AVC420 using the decoder's direct SIMD RGBA path, plus an Android
+# MediaCodec hardware H.264 decoder (with OpenH264 fallback).
 [patch.crates-io]
 ironrdp-graphics = { path = "vendor/ironrdp-graphics" }
 ironrdp-egfx = { path = "vendor/ironrdp-egfx" }

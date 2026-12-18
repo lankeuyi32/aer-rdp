@@ -10,5 +10,9 @@ pub mod client;
 pub mod compositor;
 pub mod decode;
 pub mod encode;
+#[cfg(all(target_os = "android", feature = "openh264"))]
+pub mod mediacodec;
+#[cfg(feature = "openh264")]
+mod media_pixels;
 pub mod pdu;
 pub mod server;

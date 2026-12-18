@@ -11,9 +11,9 @@ use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_echo::client::EchoClient;
 use ironrdp_egfx::client::{BitmapUpdate, GraphicsPipelineClient, GraphicsPipelineHandler};
-use ironrdp_egfx::decode::{
-    DecodedFrame, DecoderResult, H264Decoder, OpenH264Decoder, Yuv420Frame,
-};
+use ironrdp_egfx::decode::{DecodedFrame, DecoderResult, H264Decoder, OpenH264Decoder, Yuv420Frame};
+#[cfg(target_os = "android")]
+use ironrdp_egfx::decode::{AndroidMediaCodecDecoder, is_fatal_decode_error};
 use ironrdp_egfx::pdu::{
     CapabilitiesV8Flags, CapabilitiesV81Flags, CapabilitiesV10Flags, CapabilitiesV103Flags,
     CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet as EgfxCapabilitySet, Codec1Type,
@@ -125,27 +125,141 @@ impl GraphicsPipelineHandler for AerEgfxHandler {
     }
 }
 
-/// Wraps OpenH264 to time decodes.
+/// Wraps the H.264 backend to time decodes and fall back from hardware to OpenH264.
 ///
 /// Reports YUV 4:2:0 support so `ironrdp-egfx` keeps the V10.x capability sets and can decode
-/// AVC444; AVC420 is decoded directly through OpenH264's SIMD BT.709 full-range path.
+/// AVC444; AVC420 is decoded directly through OpenH264's SIMD BT.709 full-range path on other
+/// platforms, or Android MediaCodec with the same full-range BT.709 conversion on Android.
 struct AerH264Decoder {
-    inner: OpenH264Decoder,
+    backend: H264Backend,
+}
+
+enum H264Backend {
+    OpenH264(OpenH264Decoder),
+    #[cfg(target_os = "android")]
+    MediaCodec {
+        decoder: AndroidMediaCodecDecoder,
+        consecutive_failures: u32,
+    },
+}
+
+#[cfg(target_os = "android")]
+const MAX_CONSECUTIVE_MEDIACODEC_FAILURES: u32 = 8;
+
+impl AerH264Decoder {
+    #[cfg(target_os = "android")]
+    fn switch_to_open_h264<T>(
+        &mut self,
+        data: &[u8],
+        original: DecoderResult<T>,
+        decode_with: impl FnOnce(&mut OpenH264Decoder, &[u8]) -> DecoderResult<T>,
+    ) -> DecoderResult<T> {
+        let error = match original {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        match OpenH264Decoder::new() {
+            Ok(mut open_h264) => {
+                let retried = decode_with(&mut open_h264, data);
+                self.backend = H264Backend::OpenH264(open_h264);
+                if retried.is_ok() {
+                    warn!(error = %error, "switched from Android MediaCodec to OpenH264 decoder");
+                } else {
+                    warn!(error = %error, "switched from Android MediaCodec to OpenH264 decoder; retry failed");
+                }
+                retried
+            }
+            Err(open_error) => {
+                warn!(error = %open_error, "failed to initialize OpenH264 fallback decoder");
+                Err(error)
+            }
+        }
+    }
 }
 
 impl H264Decoder for AerH264Decoder {
     fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
         let started = Instant::now();
-        let frame = self.inner.decode(data);
+        #[cfg(target_os = "android")]
+        let mut fallback = false;
+        let result = match &mut self.backend {
+            H264Backend::OpenH264(inner) => inner.decode(data),
+            #[cfg(target_os = "android")]
+            H264Backend::MediaCodec {
+                decoder,
+                consecutive_failures,
+            } => match decoder.decode(data) {
+                Ok(frame) => {
+                    *consecutive_failures = 0;
+                    Ok(frame)
+                }
+                Err(error) => {
+                    let failures = consecutive_failures.saturating_add(1);
+                    *consecutive_failures = failures;
+                    if is_fatal_decode_error(&error)
+                        || failures >= MAX_CONSECUTIVE_MEDIACODEC_FAILURES
+                    {
+                        warn!(
+                            error = %error,
+                            failures,
+                            "Android MediaCodec H.264 decode failed; falling back to OpenH264"
+                        );
+                        fallback = true;
+                    }
+                    Err(error)
+                }
+            },
+        };
+        #[cfg(target_os = "android")]
+        let result = if fallback {
+            self.switch_to_open_h264(data, result, |decoder, data| decoder.decode(data))
+        } else {
+            result
+        };
         crate::stats::record_h264_decode(started.elapsed());
-        frame
+        result
     }
 
     fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
         let started = Instant::now();
-        let picture = self.inner.decode_yuv420(data);
+        #[cfg(target_os = "android")]
+        let mut fallback = false;
+        let result = match &mut self.backend {
+            H264Backend::OpenH264(inner) => inner.decode_yuv420(data),
+            #[cfg(target_os = "android")]
+            H264Backend::MediaCodec {
+                decoder,
+                consecutive_failures,
+            } => match decoder.decode_yuv420(data) {
+                Ok(frame) => {
+                    *consecutive_failures = 0;
+                    Ok(frame)
+                }
+                Err(error) => {
+                    let failures = consecutive_failures.saturating_add(1);
+                    *consecutive_failures = failures;
+                    if is_fatal_decode_error(&error)
+                        || failures >= MAX_CONSECUTIVE_MEDIACODEC_FAILURES
+                    {
+                        warn!(
+                            error = %error,
+                            failures,
+                            "Android MediaCodec H.264 decode failed; falling back to OpenH264"
+                        );
+                        fallback = true;
+                    }
+                    Err(error)
+                }
+            },
+        };
+        #[cfg(target_os = "android")]
+        let result = if fallback {
+            self.switch_to_open_h264(data, result, |decoder, data| decoder.decode_yuv420(data))
+        } else {
+            result
+        };
         crate::stats::record_h264_decode(started.elapsed());
-        picture
+        result
     }
 
     fn supports_yuv420(&self) -> bool {
@@ -153,17 +267,51 @@ impl H264Decoder for AerH264Decoder {
     }
 
     fn wait_until_ready(&mut self) -> bool {
-        self.inner.wait_until_ready()
+        match &mut self.backend {
+            H264Backend::OpenH264(inner) => inner.wait_until_ready(),
+            #[cfg(target_os = "android")]
+            H264Backend::MediaCodec { .. } => true,
+        }
     }
 
     fn reset(&mut self) {
-        self.inner.reset();
+        match &mut self.backend {
+            H264Backend::OpenH264(inner) => inner.reset(),
+            #[cfg(target_os = "android")]
+            H264Backend::MediaCodec {
+                decoder,
+                consecutive_failures,
+            } => {
+                *consecutive_failures = 0;
+                decoder.reset();
+            }
+        }
     }
 }
 
 fn create_h264_decoder() -> Option<Box<dyn H264Decoder>> {
+    #[cfg(target_os = "android")]
+    match AndroidMediaCodecDecoder::new() {
+        Ok(decoder) => {
+            info!("initialized Android MediaCodec hardware H.264 decoder");
+            return Some(Box::new(AerH264Decoder {
+                backend: H264Backend::MediaCodec {
+                    decoder,
+                    consecutive_failures: 0,
+                },
+            }));
+        }
+        Err(error) => {
+            warn!(
+                error = %error,
+                "failed to initialize Android MediaCodec H.264 decoder; falling back to OpenH264"
+            );
+        }
+    }
     match OpenH264Decoder::new() {
-        Ok(inner) => Some(Box::new(AerH264Decoder { inner })),
+        Ok(inner) => Some(Box::new(AerH264Decoder {
+            backend: H264Backend::OpenH264(inner),
+        })),
         Err(err) => {
             warn!(error = %err, "failed to initialize bundled OpenH264 decoder");
             None
@@ -236,7 +384,7 @@ fn build_connector_config(
             BandwidthMode::HighQuality => (
                 32,
                 true,
-                ConnectionType::Lan,
+                ConnectionType::Autodetect,
                 PerformanceFlags::ENABLE_FONT_SMOOTHING
                     | PerformanceFlags::ENABLE_DESKTOP_COMPOSITION
                     | PerformanceFlags::DISABLE_MENUANIMATIONS,
@@ -244,7 +392,7 @@ fn build_connector_config(
             BandwidthMode::Balanced => (
                 32,
                 true,
-                ConnectionType::Lan,
+                ConnectionType::Autodetect,
                 PerformanceFlags::ENABLE_FONT_SMOOTHING | PerformanceFlags::DISABLE_MENUANIMATIONS,
             ),
             BandwidthMode::LowBandwidth => (
@@ -612,7 +760,7 @@ mod tests {
         let cfg_bal = build_connector_config(&base, &None, AttemptSecurity::Both);
         assert_eq!(cfg_bal.client_build, 2600);
         assert!(cfg_bal.support_dyn_vc_gfx_protocol, "MS-RDPEGFX DVC flag must be enabled");
-        assert_eq!(cfg_bal.connection_type, ConnectionType::Lan);
+        assert_eq!(cfg_bal.connection_type, ConnectionType::Autodetect);
         assert_eq!(cfg_bal.compression_type, Some(CompressionType::K64));
         let bmp_bal = cfg_bal.bitmap.expect("bitmap config");
         assert_eq!(bmp_bal.color_depth, 32);
@@ -630,7 +778,7 @@ mod tests {
         let bmp_hq = cfg_hq.bitmap.expect("bitmap config");
         assert_eq!(bmp_hq.color_depth, 32);
         assert!(bmp_hq.lossy_compression);
-        assert_eq!(cfg_hq.connection_type, ConnectionType::Lan);
+        assert_eq!(cfg_hq.connection_type, ConnectionType::Autodetect);
         assert_eq!(cfg_hq.compression_type, None);
         assert!(
             cfg_hq
