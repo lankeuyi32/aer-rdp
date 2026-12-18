@@ -1,18 +1,12 @@
-//! Pure pixel-layout handling and NV12/I420 conversion used by the Android MediaCodec decoder.
+//! Pure pixel-layout handling and YUV conversion used by the Android MediaCodec decoder.
 //!
-//! The layout arithmetic and plane conversion live here without any Android dependency so the
-//! host test suite can exercise stride padding, crop rectangles and both supported color formats.
+//! The plane arithmetic and conversion live here without any Android dependency so the host
+//! test suite can exercise stride padding, crop rectangles and every chroma layout reported by
+//! `AImage_getPlane*`.
 
 use core::fmt;
 
 use crate::decode::{DecodedFrame, DecoderError, DecoderResult, Yuv420Frame};
-
-/// Android `COLOR_FormatYUV420Planar` (I420).
-#[cfg_attr(not(any(target_os = "android", test)), expect(dead_code, reason = "used by the Android MediaCodec decoder and host unit tests"))]
-pub(crate) const COLOR_FORMAT_YUV420_PLANAR: i32 = 19;
-/// Android `COLOR_FormatYUV420SemiPlanar` (NV12).
-#[cfg_attr(not(any(target_os = "android", test)), expect(dead_code, reason = "used by the Android MediaCodec decoder and host unit tests"))]
-pub(crate) const COLOR_FORMAT_YUV420_SEMI_PLANAR: i32 = 21;
 
 /// Marker source stored inside [`DecoderError`] for failures that should trigger fallback.
 #[derive(Debug)]
@@ -43,150 +37,412 @@ pub fn is_fatal_decode_error(err: &DecoderError) -> bool {
     false
 }
 
-/// Output format information reported by `AMediaCodec_getOutputFormat`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Chroma plane layout reported by `AImage_getPlane*`.
 #[cfg_attr(not(any(target_os = "android", test)), expect(dead_code, reason = "used by the Android MediaCodec decoder and host unit tests"))]
-pub(crate) struct OutputLayout {
-    pub(crate) width: i32,
-    pub(crate) height: i32,
-    pub(crate) stride: i32,
-    pub(crate) slice_height: i32,
-    pub(crate) color_format: i32,
-    pub(crate) crop_left: i32,
-    pub(crate) crop_top: i32,
-    pub(crate) crop_right: i32,
-    pub(crate) crop_bottom: i32,
+pub(crate) enum ChromaLayout<'a> {
+    /// Interleaved U/V bytes (`u_pixel_stride == v_pixel_stride == 2`).
+    Nv12(&'a [u8]),
+    /// Interleaved V/U bytes (`u_pixel_stride == v_pixel_stride == 2`).
+    Nv21(&'a [u8]),
+    /// Separate U and V planes, possibly with a pixel stride greater than one.
+    Planar {
+        u: &'a [u8],
+        v: &'a [u8],
+        u_stride: usize,
+        v_stride: usize,
+        u_pixel_stride: usize,
+        v_pixel_stride: usize,
+    },
 }
 
-impl OutputLayout {
+/// Y, U and V planes with their strides and an exclusive crop rectangle.
+///
+/// `crop_right` and `crop_bottom` are exclusive, matching Android's `AImageCropRect`.
+#[cfg_attr(not(any(target_os = "android", test)), expect(dead_code, reason = "used by the Android MediaCodec decoder and host unit tests"))]
+pub(crate) struct YuvPlanes<'a> {
+    pub(crate) y: &'a [u8],
+    pub(crate) y_stride: usize,
+    /// Row stride of the interleaved UV/VU plane, used by [`ChromaLayout::Nv12`] and
+    /// [`ChromaLayout::Nv21`].
+    pub(crate) uv_stride: usize,
+    pub(crate) chroma: ChromaLayout<'a>,
+    pub(crate) crop_left: usize,
+    pub(crate) crop_top: usize,
+    pub(crate) crop_right: usize,
+    pub(crate) crop_bottom: usize,
+}
+
+impl<'a> YuvPlanes<'a> {
     #[cfg_attr(not(any(target_os = "android", test)), expect(dead_code, reason = "used by the Android MediaCodec decoder and host unit tests"))]
-    pub(crate) const fn new(width: i32, height: i32, color_format: i32) -> Self {
-        Self {
+    pub(crate) fn to_rgba(&self) -> DecoderResult<DecodedFrame> {
+        let geometry = Geometry::from_planes(self)?;
+        let (mut rgba, width, height, rgba_stride) = rgba_buffer(&geometry)?;
+        let y_stride = u32::try_from(geometry.y_stride)
+            .map_err(|_| DecoderError::msg("MediaCodec luma stride exceeds u32"))?;
+        let y_plane = plane_start(self.y, &geometry.y)?;
+        let y_plane = y_plane
+            .get(..plane_span(geometry.y_stride, geometry.out_height, geometry.out_width)?)
+            .ok_or_else(|| DecoderError::msg("MediaCodec Y plane is smaller than the picture layout"))?;
+
+        match &self.chroma {
+            ChromaLayout::Nv12(uv) => {
+                let uv_stride = u32::try_from(self.uv_stride)
+                    .map_err(|_| DecoderError::msg("MediaCodec chroma stride exceeds u32"))?;
+                let uv_plane = plane_start(uv, &geometry.uv)?;
+                let image = yuv::YuvBiPlanarImage {
+                    y_plane,
+                    y_stride,
+                    uv_plane,
+                    uv_stride,
+                    width,
+                    height,
+                };
+                yuv::yuv_nv12_to_rgba(
+                    &image,
+                    &mut rgba,
+                    rgba_stride,
+                    yuv::YuvRange::Full,
+                    yuv::YuvStandardMatrix::Bt709,
+                    yuv::YuvConversionMode::Balanced,
+                )
+                .map_err(|error| DecoderError::new("failed to convert NV12 to RGBA", error))?;
+            }
+            ChromaLayout::Nv21(vu) => {
+                let uv_stride = u32::try_from(self.uv_stride)
+                    .map_err(|_| DecoderError::msg("MediaCodec chroma stride exceeds u32"))?;
+                let uv_plane = plane_start(vu, &geometry.uv)?;
+                let image = yuv::YuvBiPlanarImage {
+                    y_plane,
+                    y_stride,
+                    uv_plane,
+                    uv_stride,
+                    width,
+                    height,
+                };
+                yuv::yuv_nv21_to_rgba(
+                    &image,
+                    &mut rgba,
+                    rgba_stride,
+                    yuv::YuvRange::Full,
+                    yuv::YuvStandardMatrix::Bt709,
+                    yuv::YuvConversionMode::Balanced,
+                )
+                .map_err(|error| DecoderError::new("failed to convert NV21 to RGBA", error))?;
+            }
+            ChromaLayout::Planar {
+                u,
+                v,
+                u_stride,
+                v_stride,
+                u_pixel_stride,
+                v_pixel_stride,
+            } => {
+                let u_stride = *u_stride;
+                let v_stride = *v_stride;
+                let u_pixel_stride = *u_pixel_stride;
+                let v_pixel_stride = *v_pixel_stride;
+                if u_pixel_stride == 1 && v_pixel_stride == 1 {
+                    let u_plane = plane_start(u, &geometry.u)?;
+                    let v_plane = plane_start(v, &geometry.v)?;
+                    let span = plane_span(u_stride, geometry.chroma_height, geometry.chroma_width)?;
+                    let v_span = plane_span(v_stride, geometry.chroma_height, geometry.chroma_width)?;
+                    let u_plane = u_plane
+                        .get(..span)
+                        .ok_or_else(|| DecoderError::msg("MediaCodec U plane is smaller than the crop"))?;
+                    let v_plane = v_plane
+                        .get(..v_span)
+                        .ok_or_else(|| DecoderError::msg("MediaCodec V plane is smaller than the crop"))?;
+                    let image = yuv::YuvPlanarImage {
+                        y_plane,
+                        y_stride,
+                        u_plane,
+                        u_stride: u32::try_from(u_stride)
+                            .map_err(|_| DecoderError::msg("MediaCodec U stride exceeds u32"))?,
+                        v_plane,
+                        v_stride: u32::try_from(v_stride)
+                            .map_err(|_| DecoderError::msg("MediaCodec V stride exceeds u32"))?,
+                        width,
+                        height,
+                    };
+                    yuv::yuv420_to_rgba(
+                        &image,
+                        &mut rgba,
+                        rgba_stride,
+                        yuv::YuvRange::Full,
+                        yuv::YuvStandardMatrix::Bt709,
+                    )
+                    .map_err(|error| DecoderError::new("failed to convert I420 to RGBA", error))?;
+                } else {
+                    let u_packed = unpack_plane(
+                        u,
+                        u_stride,
+                        &geometry.u,
+                        geometry.chroma_width,
+                        u_pixel_stride,
+                    )?;
+                    let v_packed = unpack_plane(
+                        v,
+                        v_stride,
+                        &geometry.v,
+                        geometry.chroma_width,
+                        v_pixel_stride,
+                    )?;
+                    let chroma_stride = u32::try_from(geometry.chroma_width)
+                        .map_err(|_| DecoderError::msg("MediaCodec chroma width exceeds u32"))?;
+                    let image = yuv::YuvPlanarImage {
+                        y_plane,
+                        y_stride,
+                        u_plane: &u_packed,
+                        u_stride: chroma_stride,
+                        v_plane: &v_packed,
+                        v_stride: chroma_stride,
+                        width,
+                        height,
+                    };
+                    yuv::yuv420_to_rgba(
+                        &image,
+                        &mut rgba,
+                        rgba_stride,
+                        yuv::YuvRange::Full,
+                        yuv::YuvStandardMatrix::Bt709,
+                    )
+                    .map_err(|error| {
+                        DecoderError::new("failed to convert planar YUV to RGBA", error)
+                    })?;
+                }
+            }
+        }
+        Ok(DecodedFrame::new(rgba, width, height))
+    }
+
+    #[cfg_attr(not(any(target_os = "android", test)), expect(dead_code, reason = "used by the Android MediaCodec decoder and host unit tests"))]
+    pub(crate) fn to_yuv420(&self) -> DecoderResult<Yuv420Frame> {
+        let geometry = Geometry::from_planes(self)?;
+        let (width, height) = frame_dimensions(&geometry)?;
+        let y_plane = plane_start(self.y, &geometry.y)?;
+        let luma = copy_rows(y_plane, geometry.y_stride, geometry.out_width, geometry.out_height)?;
+
+        let (u, v) = match &self.chroma {
+            ChromaLayout::Nv12(uv) => unpack_interleaved(
+                uv,
+                self.uv_stride,
+                &geometry.uv,
+                geometry.chroma_width,
+                false,
+            )?,
+            ChromaLayout::Nv21(vu) => unpack_interleaved(
+                vu,
+                self.uv_stride,
+                &geometry.uv,
+                geometry.chroma_width,
+                true,
+            )?,
+            ChromaLayout::Planar {
+                u,
+                v,
+                u_stride,
+                v_stride,
+                u_pixel_stride,
+                v_pixel_stride,
+            } => {
+                let u = copy_plane(u, *u_stride, &geometry.u, geometry.chroma_width, *u_pixel_stride)?;
+                let v = copy_plane(v, *v_stride, &geometry.v, geometry.chroma_width, *v_pixel_stride)?;
+                (u, v)
+            }
+        };
+        Yuv420Frame::new(
             width,
             height,
-            stride: width,
-            slice_height: height,
-            color_format,
-            crop_left: 0,
-            crop_top: 0,
-            crop_right: -1,
-            crop_bottom: -1,
-        }
+            luma,
+            geometry.out_width,
+            u,
+            v,
+            geometry.chroma_width,
+        )
+    }
+}
+
+/// Plane location within a buffer: row start, byte column start and row stride.
+#[derive(Debug, Clone, Copy)]
+struct PlaneRect {
+    row: usize,
+    col: usize,
+    stride: usize,
+    rows: usize,
+    cols_bytes: usize,
+}
+
+impl PlaneRect {
+    fn start(&self) -> DecoderResult<usize> {
+        self.row
+            .checked_mul(self.stride)
+            .and_then(|value| value.checked_add(self.col))
+            .ok_or_else(|| DecoderError::msg("MediaCodec plane offset overflows"))
     }
 
-    #[cfg_attr(not(any(target_os = "android", test)), expect(dead_code, reason = "used by the Android MediaCodec decoder and host unit tests"))]
-    pub(crate) fn to_rgba(&self, buffer: &[u8]) -> DecoderResult<DecodedFrame> {
-        let geometry = Geometry::from_layout(self)?;
-        match geometry.color_format {
-            COLOR_FORMAT_YUV420_SEMI_PLANAR => nv12_to_rgba(buffer, &geometry),
-            COLOR_FORMAT_YUV420_PLANAR => i420_to_rgba(buffer, &geometry),
-            other => Err(fatal_error(format!(
-                "unsupported MediaCodec output color format {other}"
-            ))),
+    fn validate(&self, plane: &[u8]) -> DecoderResult<usize> {
+        if self.rows == 0 || self.cols_bytes == 0 || self.stride == 0 {
+            return Err(DecoderError::msg("MediaCodec plane geometry is empty"));
         }
-    }
-
-    #[cfg_attr(not(any(target_os = "android", test)), expect(dead_code, reason = "used by the Android MediaCodec decoder and host unit tests"))]
-    pub(crate) fn to_yuv420(&self, buffer: &[u8]) -> DecoderResult<Yuv420Frame> {
-        let geometry = Geometry::from_layout(self)?;
-        match geometry.color_format {
-            COLOR_FORMAT_YUV420_SEMI_PLANAR => nv12_to_yuv420(buffer, &geometry),
-            COLOR_FORMAT_YUV420_PLANAR => i420_to_yuv420(buffer, &geometry),
-            other => Err(fatal_error(format!(
-                "unsupported MediaCodec output color format {other}"
-            ))),
+        let row_end = self
+            .col
+            .checked_add(self.cols_bytes)
+            .ok_or_else(|| DecoderError::msg("MediaCodec plane row overflows"))?;
+        if row_end > self.stride {
+            return Err(DecoderError::msg("MediaCodec plane stride is too small for the crop"));
         }
+        let start = self.start()?;
+        let last_row = self
+            .row
+            .checked_add(self.rows - 1)
+            .and_then(|value| value.checked_mul(self.stride))
+            .and_then(|value| value.checked_add(self.col))
+            .ok_or_else(|| DecoderError::msg("MediaCodec plane end overflows"))?;
+        let end = last_row
+            .checked_add(self.cols_bytes)
+            .ok_or_else(|| DecoderError::msg("MediaCodec plane end overflows"))?;
+        if end > plane.len() {
+            return Err(DecoderError::msg("MediaCodec plane is smaller than the picture layout"));
+        }
+        Ok(start)
     }
 }
 
 struct Geometry {
-    color_format: i32,
-    y_stride: usize,
-    slice_height: usize,
-    /// Byte offset of the first chroma row, `slice_height * y_stride`.
-    slice_bytes: usize,
-    crop_left: usize,
-    crop_top: usize,
     out_width: usize,
     out_height: usize,
-    y_offset: usize,
+    y_stride: usize,
+    chroma_width: usize,
     chroma_height: usize,
+    y: PlaneRect,
+    uv: PlaneRect,
+    u: PlaneRect,
+    v: PlaneRect,
 }
 
 impl Geometry {
-    fn from_layout(layout: &OutputLayout) -> DecoderResult<Self> {
-        let width = positive(layout.width).ok_or_else(|| DecoderError::msg("MediaCodec reported an invalid output width"))?;
-        let height = positive(layout.height).ok_or_else(|| DecoderError::msg("MediaCodec reported an invalid output height"))?;
-        let y_stride = positive(layout.stride).unwrap_or(width).max(width);
-        let slice_height = positive(layout.slice_height).unwrap_or(height).max(height);
-        let slice_bytes = slice_height
-            .checked_mul(y_stride)
-            .ok_or_else(|| DecoderError::msg("MediaCodec output layout overflows the buffer size"))?;
-
-        let crop_left = non_negative(layout.crop_left).min(width - 1);
-        let crop_top = non_negative(layout.crop_top).min(height - 1);
-        let crop_right = match usize::try_from(layout.crop_right) {
-            Ok(value) if value < width => value,
-            _ => width - 1,
-        };
-        let crop_bottom = match usize::try_from(layout.crop_bottom) {
-            Ok(value) if value < height => value,
-            _ => height - 1,
-        };
-        if crop_right < crop_left || crop_bottom < crop_top {
+    fn from_planes(planes: &YuvPlanes<'_>) -> DecoderResult<Self> {
+        if planes.crop_right <= planes.crop_left || planes.crop_bottom <= planes.crop_top {
             return Err(DecoderError::msg("MediaCodec output crop rectangle is empty"));
         }
-        let out_width = crop_right - crop_left + 1;
-        let out_height = crop_bottom - crop_top + 1;
-        let y_offset = crop_top
-            .checked_mul(y_stride)
-            .and_then(|value| value.checked_add(crop_left))
-            .ok_or_else(|| DecoderError::msg("MediaCodec output crop offset overflows"))?;
+        let out_width = planes.crop_right - planes.crop_left;
+        let out_height = planes.crop_bottom - planes.crop_top;
+        let y_stride = planes.y_stride;
+        if y_stride == 0 {
+            return Err(DecoderError::msg("MediaCodec luma stride is zero"));
+        }
+        let chroma_x = planes.crop_left / 2;
+        let chroma_y = planes.crop_top / 2;
+        let chroma_width = out_width.div_ceil(2);
         let chroma_height = out_height.div_ceil(2);
 
+        let y = PlaneRect {
+            row: planes.crop_top,
+            col: planes.crop_left,
+            stride: y_stride,
+            rows: out_height,
+            cols_bytes: out_width,
+        };
+
+        let uv = PlaneRect {
+            row: chroma_y,
+            col: chroma_x
+                .checked_mul(2)
+                .ok_or_else(|| DecoderError::msg("MediaCodec chroma offset overflows"))?,
+            stride: planes.uv_stride,
+            rows: chroma_height,
+            cols_bytes: chroma_width
+                .checked_mul(2)
+                .ok_or_else(|| DecoderError::msg("MediaCodec chroma row overflows"))?,
+        };
+
+        let u = match &planes.chroma {
+            ChromaLayout::Planar {
+                u_stride,
+                u_pixel_stride,
+                ..
+            } => make_planar_rect(
+                chroma_y,
+                chroma_x,
+                *u_stride,
+                chroma_height,
+                chroma_width,
+                *u_pixel_stride,
+            )?,
+            _ => uv,
+        };
+        let v = match &planes.chroma {
+            ChromaLayout::Planar {
+                v_stride,
+                v_pixel_stride,
+                ..
+            } => make_planar_rect(
+                chroma_y,
+                chroma_x,
+                *v_stride,
+                chroma_height,
+                chroma_width,
+                *v_pixel_stride,
+            )?,
+            _ => uv,
+        };
+
         Ok(Self {
-            color_format: layout.color_format,
-            y_stride,
-            slice_height,
-            slice_bytes,
-            crop_left,
-            crop_top,
             out_width,
             out_height,
-            y_offset,
+            y_stride,
+            chroma_width,
             chroma_height,
+            y,
+            uv,
+            u,
+            v,
         })
     }
 }
 
-fn positive(value: i32) -> Option<usize> {
-    usize::try_from(value).ok().filter(|&value| value > 0)
-}
-
-fn non_negative(value: i32) -> usize {
-    usize::try_from(value).unwrap_or(0)
-}
-
-fn plane_slice<'a>(
-    buffer: &'a [u8],
-    offset: usize,
+fn make_planar_rect(
+    row: usize,
+    chroma_x: usize,
     stride: usize,
     rows: usize,
-    row_bytes: usize,
-) -> DecoderResult<&'a [u8]> {
+    cols: usize,
+    pixel_stride: usize,
+) -> DecoderResult<PlaneRect> {
+    if pixel_stride == 0 {
+        return Err(DecoderError::msg("MediaCodec chroma pixel stride is zero"));
+    }
+    let col = chroma_x
+        .checked_mul(pixel_stride)
+        .ok_or_else(|| DecoderError::msg("MediaCodec chroma column overflows"))?;
+    let cols_bytes = (cols - 1)
+        .checked_mul(pixel_stride)
+        .and_then(|value| value.checked_add(1))
+        .ok_or_else(|| DecoderError::msg("MediaCodec chroma row overflows"))?;
+    Ok(PlaneRect {
+        row,
+        col,
+        stride,
+        rows,
+        cols_bytes,
+    })
+}
+
+fn plane_start<'a>(plane: &'a [u8], rect: &PlaneRect) -> DecoderResult<&'a [u8]> {
+    let start = rect.validate(plane)?;
+    plane
+        .get(start..)
+        .ok_or_else(|| DecoderError::msg("MediaCodec plane offset is out of bounds"))
+}
+
+fn plane_span(stride: usize, rows: usize, row_bytes: usize) -> DecoderResult<usize> {
     if rows == 0 || row_bytes == 0 || stride < row_bytes {
         return Err(DecoderError::msg("MediaCodec plane stride is too small for the crop"));
     }
-    let needed = stride
+    stride
         .checked_mul(rows - 1)
         .and_then(|value| value.checked_add(row_bytes))
-        .ok_or_else(|| DecoderError::msg("MediaCodec output plane size overflows"))?;
-    let end = offset
-        .checked_add(needed)
-        .ok_or_else(|| DecoderError::msg("MediaCodec output plane offset overflows"))?;
-    buffer
-        .get(offset..end)
-        .ok_or_else(|| DecoderError::msg("MediaCodec output buffer is smaller than the picture layout"))
+        .ok_or_else(|| DecoderError::msg("MediaCodec plane size overflows"))
 }
 
 fn rgba_buffer(geometry: &Geometry) -> DecoderResult<(Vec<u8>, u32, u32, u32)> {
@@ -205,181 +461,6 @@ fn rgba_buffer(geometry: &Geometry) -> DecoderResult<(Vec<u8>, u32, u32, u32)> {
         .and_then(|value| value.checked_mul(4))
         .ok_or_else(|| DecoderError::msg("MediaCodec RGBA buffer size overflows"))?;
     Ok((vec![0u8; rgba_size], width, height, rgba_stride))
-}
-
-fn nv12_planes<'a>(buffer: &'a [u8], geometry: &Geometry) -> DecoderResult<(&'a [u8], &'a [u8])> {
-    let y_plane = plane_slice(
-        buffer,
-        geometry.y_offset,
-        geometry.y_stride,
-        geometry.out_height,
-        geometry.out_width,
-    )?;
-    let chroma_offset_row = (geometry.crop_top / 2)
-        .checked_mul(geometry.y_stride)
-        .ok_or_else(|| DecoderError::msg("MediaCodec NV12 chroma offset overflows"))?;
-    let uv_offset = geometry
-        .slice_bytes
-        .checked_add(chroma_offset_row)
-        .and_then(|value| value.checked_add(geometry.crop_left & !1))
-        .ok_or_else(|| DecoderError::msg("MediaCodec NV12 chroma offset overflows"))?;
-    let chroma_row_bytes = geometry.out_width.div_ceil(2) * 2;
-    let uv_plane = plane_slice(
-        buffer,
-        uv_offset,
-        geometry.y_stride,
-        geometry.chroma_height,
-        chroma_row_bytes,
-    )?;
-    Ok((y_plane, uv_plane))
-}
-
-fn nv12_to_rgba(buffer: &[u8], geometry: &Geometry) -> DecoderResult<DecodedFrame> {
-    let (y_plane, uv_plane) = nv12_planes(buffer, geometry)?;
-    let (mut rgba, width, height, rgba_stride) = rgba_buffer(geometry)?;
-    let y_stride = u32::try_from(geometry.y_stride)
-        .map_err(|_| DecoderError::msg("MediaCodec luma stride exceeds u32"))?;
-    let image = yuv::YuvBiPlanarImage {
-        y_plane,
-        y_stride,
-        uv_plane,
-        uv_stride: y_stride,
-        width,
-        height,
-    };
-    yuv::yuv_nv12_to_rgba(
-        &image,
-        &mut rgba,
-        rgba_stride,
-        yuv::YuvRange::Full,
-        yuv::YuvStandardMatrix::Bt709,
-        yuv::YuvConversionMode::Balanced,
-    )
-    .map_err(|error| DecoderError::new("failed to convert NV12 to RGBA", error))?;
-    Ok(DecodedFrame::new(rgba, width, height))
-}
-
-fn i420_planes<'a>(buffer: &'a [u8], geometry: &Geometry) -> DecoderResult<(&'a [u8], &'a [u8], &'a [u8])> {
-    if geometry.y_stride % 2 != 0 {
-        return Err(DecoderError::msg("MediaCodec I420 luma stride is odd"));
-    }
-    let uv_stride = geometry.y_stride / 2;
-    let chroma_row_bytes = geometry.out_width.div_ceil(2);
-    let chroma_offset_row = (geometry.crop_top / 2)
-        .checked_mul(uv_stride)
-        .ok_or_else(|| DecoderError::msg("MediaCodec I420 chroma offset overflows"))?;
-    let chroma_offset_col = geometry.crop_left / 2;
-
-    let y_plane = plane_slice(
-        buffer,
-        geometry.y_offset,
-        geometry.y_stride,
-        geometry.out_height,
-        geometry.out_width,
-    )?;
-
-    let u_offset = geometry
-        .slice_bytes
-        .checked_add(chroma_offset_row)
-        .and_then(|value| value.checked_add(chroma_offset_col))
-        .ok_or_else(|| DecoderError::msg("MediaCodec I420 U plane offset overflows"))?;
-    let u_plane = plane_slice(
-        buffer,
-        u_offset,
-        uv_stride,
-        geometry.chroma_height,
-        chroma_row_bytes,
-    )?;
-
-    let v_base = geometry
-        .slice_bytes
-        .checked_add(
-            (geometry.slice_height / 2)
-                .checked_mul(uv_stride)
-                .ok_or_else(|| DecoderError::msg("MediaCodec I420 V plane offset overflows"))?,
-        )
-        .ok_or_else(|| DecoderError::msg("MediaCodec I420 V plane offset overflows"))?;
-    let v_offset = v_base
-        .checked_add(chroma_offset_row)
-        .and_then(|value| value.checked_add(chroma_offset_col))
-        .ok_or_else(|| DecoderError::msg("MediaCodec I420 V plane offset overflows"))?;
-    let v_plane = plane_slice(
-        buffer,
-        v_offset,
-        uv_stride,
-        geometry.chroma_height,
-        chroma_row_bytes,
-    )?;
-
-    Ok((y_plane, u_plane, v_plane))
-}
-
-fn i420_to_rgba(buffer: &[u8], geometry: &Geometry) -> DecoderResult<DecodedFrame> {
-    let (y_plane, u_plane, v_plane) = i420_planes(buffer, geometry)?;
-    let (mut rgba, width, height, rgba_stride) = rgba_buffer(geometry)?;
-    let y_stride = u32::try_from(geometry.y_stride)
-        .map_err(|_| DecoderError::msg("MediaCodec luma stride exceeds u32"))?;
-    let uv_stride = u32::try_from(geometry.y_stride / 2)
-        .map_err(|_| DecoderError::msg("MediaCodec chroma stride exceeds u32"))?;
-    let image = yuv::YuvPlanarImage {
-        y_plane,
-        y_stride,
-        u_plane,
-        u_stride: uv_stride,
-        v_plane,
-        v_stride: uv_stride,
-        width,
-        height,
-    };
-    yuv::yuv420_to_rgba(
-        &image,
-        &mut rgba,
-        rgba_stride,
-        yuv::YuvRange::Full,
-        yuv::YuvStandardMatrix::Bt709,
-    )
-    .map_err(|error| DecoderError::new("failed to convert I420 to RGBA", error))?;
-    Ok(DecodedFrame::new(rgba, width, height))
-}
-
-fn nv12_to_yuv420(buffer: &[u8], geometry: &Geometry) -> DecoderResult<Yuv420Frame> {
-    let (y_plane, uv_plane) = nv12_planes(buffer, geometry)?;
-    let (width, height) = frame_dimensions(geometry)?;
-    let chroma_width = geometry.out_width.div_ceil(2);
-    let chroma_stride = chroma_width;
-    let luma = copy_rows(y_plane, geometry.y_stride, geometry.out_width, geometry.out_height)?;
-    let mut u = Vec::with_capacity(chroma_width * geometry.chroma_height);
-    let mut v = Vec::with_capacity(chroma_width * geometry.chroma_height);
-    for row in 0..geometry.chroma_height {
-        let start = row * geometry.y_stride;
-        let row_bytes = uv_plane
-            .get(start..start + chroma_width * 2)
-            .ok_or_else(|| DecoderError::msg("MediaCodec NV12 chroma row is out of bounds"))?;
-        for pair in row_bytes.chunks_exact(2) {
-            u.push(pair[0]);
-            v.push(pair[1]);
-        }
-    }
-    Yuv420Frame::new(
-        width,
-        height,
-        luma,
-        geometry.out_width,
-        u,
-        v,
-        chroma_stride,
-    )
-}
-
-fn i420_to_yuv420(buffer: &[u8], geometry: &Geometry) -> DecoderResult<Yuv420Frame> {
-    let (y_plane, u_plane, v_plane) = i420_planes(buffer, geometry)?;
-    let (width, height) = frame_dimensions(geometry)?;
-    let chroma_width = geometry.out_width.div_ceil(2);
-    let uv_stride = geometry.y_stride / 2;
-    let luma = copy_rows(y_plane, geometry.y_stride, geometry.out_width, geometry.out_height)?;
-    let u = copy_rows(u_plane, uv_stride, chroma_width, geometry.chroma_height)?;
-    let v = copy_rows(v_plane, uv_stride, chroma_width, geometry.chroma_height)?;
-    Yuv420Frame::new(width, height, luma, geometry.out_width, u, v, chroma_width)
 }
 
 fn frame_dimensions(geometry: &Geometry) -> DecoderResult<(u16, u16)> {
@@ -410,116 +491,256 @@ fn copy_rows(plane: &[u8], stride: usize, row_bytes: usize, rows: usize) -> Deco
     Ok(output)
 }
 
+fn unpack_plane(
+    plane: &[u8],
+    stride: usize,
+    rect: &PlaneRect,
+    cols: usize,
+    pixel_stride: usize,
+) -> DecoderResult<Vec<u8>> {
+    let start = rect.validate(plane)?;
+    let total = cols
+        .checked_mul(rect.rows)
+        .ok_or_else(|| DecoderError::msg("MediaCodec chroma copy size overflows"))?;
+    let mut output = Vec::with_capacity(total);
+    for row in 0..rect.rows {
+        let row_start = start
+            .checked_add(
+                row.checked_mul(stride)
+                    .ok_or_else(|| DecoderError::msg("MediaCodec chroma row overflows"))?,
+            )
+            .ok_or_else(|| DecoderError::msg("MediaCodec chroma row overflows"))?;
+        for col in 0..cols {
+            let index = row_start
+                .checked_add(
+                    col.checked_mul(pixel_stride)
+                        .ok_or_else(|| DecoderError::msg("MediaCodec chroma column overflows"))?,
+                )
+                .ok_or_else(|| DecoderError::msg("MediaCodec chroma column overflows"))?;
+            let value = plane
+                .get(index)
+                .ok_or_else(|| DecoderError::msg("MediaCodec chroma plane is smaller than the crop"))?;
+            output.push(*value);
+        }
+    }
+    Ok(output)
+}
+
+fn copy_plane(
+    plane: &[u8],
+    stride: usize,
+    rect: &PlaneRect,
+    cols: usize,
+    pixel_stride: usize,
+) -> DecoderResult<Vec<u8>> {
+    if pixel_stride == 1 {
+        let start = rect.validate(plane)?;
+        let slice = plane
+            .get(start..)
+            .ok_or_else(|| DecoderError::msg("MediaCodec chroma plane offset is out of bounds"))?;
+        copy_rows(slice, stride, cols, rect.rows)
+    } else {
+        unpack_plane(plane, stride, rect, cols, pixel_stride)
+    }
+}
+
+fn unpack_interleaved(
+    plane: &[u8],
+    stride: usize,
+    rect: &PlaneRect,
+    cols: usize,
+    swap: bool,
+) -> DecoderResult<(Vec<u8>, Vec<u8>)> {
+    let start = rect.validate(plane)?;
+    let total = cols
+        .checked_mul(rect.rows)
+        .ok_or_else(|| DecoderError::msg("MediaCodec chroma copy size overflows"))?;
+    let mut u = Vec::with_capacity(total);
+    let mut v = Vec::with_capacity(total);
+    for row in 0..rect.rows {
+        let row_start = start
+            .checked_add(
+                row.checked_mul(stride)
+                    .ok_or_else(|| DecoderError::msg("MediaCodec chroma row overflows"))?,
+            )
+            .ok_or_else(|| DecoderError::msg("MediaCodec chroma row overflows"))?;
+        let row_end = row_start
+            .checked_add(cols * 2)
+            .ok_or_else(|| DecoderError::msg("MediaCodec chroma row overflows"))?;
+        let row_bytes = plane
+            .get(row_start..row_end)
+            .ok_or_else(|| DecoderError::msg("MediaCodec interleaved chroma row is out of bounds"))?;
+        for pair in row_bytes.chunks_exact(2) {
+            if swap {
+                v.push(pair[0]);
+                u.push(pair[1]);
+            } else {
+                u.push(pair[0]);
+                v.push(pair[1]);
+            }
+        }
+    }
+    Ok((u, v))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{
-        COLOR_FORMAT_YUV420_PLANAR, COLOR_FORMAT_YUV420_SEMI_PLANAR, OutputLayout, is_fatal_decode_error,
-    };
+    use super::{ChromaLayout, YuvPlanes, fatal_error, is_fatal_decode_error};
 
-    fn layout(
-        width: i32,
-        height: i32,
-        stride: i32,
-        slice_height: i32,
-        color_format: i32,
-        crop_left: i32,
-        crop_top: i32,
-        crop_right: i32,
-        crop_bottom: i32,
-    ) -> OutputLayout {
-        OutputLayout {
-            width,
-            height,
-            stride,
-            slice_height,
-            color_format,
-            crop_left,
-            crop_top,
-            crop_right,
-            crop_bottom,
-        }
-    }
-
-    fn fill_padded_nv12() -> (Vec<u8>, OutputLayout) {
-        let width = 8i32;
-        let height = 6i32;
-        let stride = 10usize;
-        let slice_height = 8usize;
-        let layout = layout(
-            width,
-            height,
-            layout_stride(stride),
-            layout_stride(slice_height),
-            COLOR_FORMAT_YUV420_SEMI_PLANAR,
-            2,
-            2,
-            5,
-            4,
-        );
-        let mut buffer = vec![0u8; stride * slice_height + stride * (slice_height / 2)];
-        for row in 0..slice_height {
-            for col in 0..stride {
-                buffer[row * stride + col] = u8::try_from(10 + row * 16 + col).unwrap();
-            }
-        }
-        let uv_base = stride * slice_height;
-        for row in 0..slice_height / 2 {
-            for col in 0..stride {
-                buffer[uv_base + row * stride + col] = u8::try_from(100 + row * 20 + col).unwrap();
-            }
-        }
-        (buffer, layout)
-    }
-
-    fn layout_stride(value: usize) -> i32 {
-        i32::try_from(value).unwrap()
-    }
-
-    #[test]
-    fn nv12_with_stride_padding_and_crop_converts_to_rgba() {
-        let (buffer, layout) = fill_padded_nv12();
-        let frame = layout.to_rgba(&buffer).expect("NV12 conversion must succeed");
-        assert_eq!((frame.width(), frame.height()), (4, 3));
-
-        let stride = 10usize;
-        let slice_height = 8usize;
-        let mut packed_y = Vec::new();
-        for row in 2..5 {
-            for col in 2..6 {
-                packed_y.push(u8::try_from(10 + row * 16 + col).unwrap());
-            }
-        }
-        let mut packed_uv = Vec::new();
-        let uv_base = stride * slice_height;
-        for row in 1..3 {
-            let start = uv_base + row * stride + 2;
-            packed_uv.extend_from_slice(&buffer[start..start + 4]);
-        }
-        let mut expected = vec![0u8; 4 * 3 * 4];
+    fn nv12_reference(
+        y_plane: &[u8],
+        uv_plane: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Vec<u8> {
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
         let image = yuv::YuvBiPlanarImage {
-            y_plane: &packed_y,
-            y_stride: 4,
-            uv_plane: &packed_uv,
-            uv_stride: 4,
-            width: 4,
-            height: 3,
+            y_plane,
+            y_stride: width,
+            uv_plane,
+            uv_stride: width,
+            width,
+            height,
         };
         yuv::yuv_nv12_to_rgba(
             &image,
-            &mut expected,
-            4 * 4,
+            &mut rgba,
+            width * 4,
             yuv::YuvRange::Full,
             yuv::YuvStandardMatrix::Bt709,
             yuv::YuvConversionMode::Balanced,
         )
-        .expect("reference conversion must succeed");
-        assert_eq!(frame.data(), expected.as_slice());
+        .expect("reference NV12 conversion must succeed");
+        rgba
+    }
+
+    fn nv21_reference(
+        y_plane: &[u8],
+        vu_plane: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Vec<u8> {
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        let image = yuv::YuvBiPlanarImage {
+            y_plane,
+            y_stride: width,
+            uv_plane: vu_plane,
+            uv_stride: width,
+            width,
+            height,
+        };
+        yuv::yuv_nv21_to_rgba(
+            &image,
+            &mut rgba,
+            width * 4,
+            yuv::YuvRange::Full,
+            yuv::YuvStandardMatrix::Bt709,
+            yuv::YuvConversionMode::Balanced,
+        )
+        .expect("reference NV21 conversion must succeed");
+        rgba
+    }
+
+    fn i420_reference(
+        y_plane: &[u8],
+        u_plane: &[u8],
+        v_plane: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Vec<u8> {
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        let chroma_stride = width.div_ceil(2);
+        let image = yuv::YuvPlanarImage {
+            y_plane,
+            y_stride: width,
+            u_plane,
+            u_stride: chroma_stride,
+            v_plane,
+            v_stride: chroma_stride,
+            width,
+            height,
+        };
+        yuv::yuv420_to_rgba(
+            &image,
+            &mut rgba,
+            width * 4,
+            yuv::YuvRange::Full,
+            yuv::YuvStandardMatrix::Bt709,
+        )
+        .expect("reference I420 conversion must succeed");
+        rgba
     }
 
     #[test]
-    fn nv12_with_stride_padding_and_crop_yields_yuv420_planes() {
-        let (buffer, layout) = fill_padded_nv12();
-        let frame = layout.to_yuv420(&buffer).expect("NV12 YUV420 conversion must succeed");
+    fn nv12_with_stride_padding_and_exclusive_crop_converts_to_rgba() {
+        let stride = 10usize;
+        let slice_height = 8usize;
+        let mut y = vec![0u8; stride * slice_height];
+        for row in 0..slice_height {
+            for col in 0..stride {
+                y[row * stride + col] = u8::try_from(10 + row * 16 + col).unwrap();
+            }
+        }
+        let mut uv = vec![0u8; stride * (slice_height / 2)];
+        for row in 0..slice_height / 2 {
+            for col in 0..stride {
+                uv[row * stride + col] = u8::try_from(100 + row * 20 + col).unwrap();
+            }
+        }
+        let planes = YuvPlanes {
+            y: &y,
+            y_stride: stride,
+            uv_stride: stride,
+            chroma: ChromaLayout::Nv12(&uv),
+            crop_left: 2,
+            crop_top: 2,
+            crop_right: 6,
+            crop_bottom: 5,
+        };
+        let frame = planes.to_rgba().expect("NV12 conversion must succeed");
+        assert_eq!((frame.width(), frame.height()), (4, 3));
+
+        let mut packed_y = Vec::new();
+        for row in 2..5 {
+            for col in 2..6 {
+                packed_y.push(y[row * stride + col]);
+            }
+        }
+        let mut packed_uv = Vec::new();
+        for row in 1..3 {
+            let start = row * stride + 2;
+            packed_uv.extend_from_slice(&uv[start..start + 4]);
+        }
+        assert_eq!(frame.data(), nv12_reference(&packed_y, &packed_uv, 4, 3).as_slice());
+    }
+
+    #[test]
+    fn nv12_with_stride_padding_and_exclusive_crop_yields_yuv420_planes() {
+        let stride = 10usize;
+        let slice_height = 8usize;
+        let mut y = vec![0u8; stride * slice_height];
+        for row in 0..slice_height {
+            for col in 0..stride {
+                y[row * stride + col] = u8::try_from(10 + row * 16 + col).unwrap();
+            }
+        }
+        let mut uv = vec![0u8; stride * (slice_height / 2)];
+        for row in 0..slice_height / 2 {
+            for col in 0..stride {
+                uv[row * stride + col] = u8::try_from(100 + row * 20 + col).unwrap();
+            }
+        }
+        let planes = YuvPlanes {
+            y: &y,
+            y_stride: stride,
+            uv_stride: stride,
+            chroma: ChromaLayout::Nv12(&uv),
+            crop_left: 2,
+            crop_top: 2,
+            crop_right: 6,
+            crop_bottom: 5,
+        };
+        let frame = planes.to_yuv420().expect("NV12 YUV420 conversion must succeed");
         assert_eq!((frame.width(), frame.height()), (4, 3));
         assert_eq!(frame.luma_row(0), Some(&[44, 45, 46, 47][..]));
         assert_eq!(frame.luma_row(2), Some(&[76, 77, 78, 79][..]));
@@ -530,123 +751,187 @@ mod tests {
     }
 
     #[test]
-    fn i420_with_stride_padding_and_crop_converts_to_rgba() {
-        let width = 8i32;
-        let height = 8i32;
+    fn nv21_with_stride_padding_and_exclusive_crop_converts_to_rgba() {
+        let stride = 10usize;
+        let slice_height = 8usize;
+        let mut y = vec![0u8; stride * slice_height];
+        for row in 0..slice_height {
+            for col in 0..stride {
+                y[row * stride + col] = u8::try_from(15 + row * 9 + col).unwrap();
+            }
+        }
+        let mut vu = vec![0u8; stride * (slice_height / 2)];
+        for row in 0..slice_height / 2 {
+            for col in 0..stride {
+                vu[row * stride + col] = u8::try_from(120 + row * 11 + col).unwrap();
+            }
+        }
+        let planes = YuvPlanes {
+            y: &y,
+            y_stride: stride,
+            uv_stride: stride,
+            chroma: ChromaLayout::Nv21(&vu),
+            crop_left: 2,
+            crop_top: 2,
+            crop_right: 6,
+            crop_bottom: 5,
+        };
+        let frame = planes.to_rgba().expect("NV21 conversion must succeed");
+        assert_eq!((frame.width(), frame.height()), (4, 3));
+
+        let mut packed_y = Vec::new();
+        for row in 2..5 {
+            for col in 2..6 {
+                packed_y.push(y[row * stride + col]);
+            }
+        }
+        let mut packed_vu = Vec::new();
+        for row in 1..3 {
+            let start = row * stride + 2;
+            packed_vu.extend_from_slice(&vu[start..start + 4]);
+        }
+        assert_eq!(frame.data(), nv21_reference(&packed_y, &packed_vu, 4, 3).as_slice());
+
+        let planes_frame = planes.to_yuv420().expect("NV21 YUV420 conversion must succeed");
+        assert_eq!(planes_frame.luma_row(0), Some(&packed_y[..4]));
+        assert_eq!(planes_frame.u_row(0), Some(&[packed_vu[1], packed_vu[3]][..]));
+        assert_eq!(planes_frame.v_row(0), Some(&[packed_vu[0], packed_vu[2]][..]));
+    }
+
+    #[test]
+    fn i420_with_stride_padding_and_exclusive_crop_converts_to_rgba() {
         let stride = 12usize;
         let slice_height = 10usize;
         let uv_stride = stride / 2;
-        let layout = layout(
-            width,
-            height,
-            layout_stride(stride),
-            layout_stride(slice_height),
-            COLOR_FORMAT_YUV420_PLANAR,
-            2,
-            2,
-            5,
-            5,
-        );
-        let y_size = stride * slice_height;
-        let chroma_size = uv_stride * (slice_height / 2);
-        let mut buffer = vec![0u8; y_size + chroma_size * 2];
+        let mut y = vec![0u8; stride * slice_height];
         for row in 0..slice_height {
             for col in 0..stride {
-                buffer[row * stride + col] = u8::try_from(20 + row * 12 + col).unwrap();
+                y[row * stride + col] = u8::try_from(20 + row * 12 + col).unwrap();
             }
         }
+        let mut u = vec![0u8; uv_stride * (slice_height / 2)];
+        let mut v = vec![0u8; uv_stride * (slice_height / 2)];
         for row in 0..slice_height / 2 {
             for col in 0..uv_stride {
-                buffer[y_size + row * uv_stride + col] = u8::try_from(110 + row * 15 + col).unwrap();
-                buffer[y_size + chroma_size + row * uv_stride + col] =
-                    u8::try_from(160 + row * 15 + col).unwrap();
+                u[row * uv_stride + col] = u8::try_from(110 + row * 15 + col).unwrap();
+                v[row * uv_stride + col] = u8::try_from(160 + row * 15 + col).unwrap();
             }
         }
-
-        let frame = layout.to_rgba(&buffer).expect("I420 conversion must succeed");
+        let planes = YuvPlanes {
+            y: &y,
+            y_stride: stride,
+            uv_stride: 0,
+            chroma: ChromaLayout::Planar {
+                u: &u,
+                v: &v,
+                u_stride: uv_stride,
+                v_stride: uv_stride,
+                u_pixel_stride: 1,
+                v_pixel_stride: 1,
+            },
+            crop_left: 2,
+            crop_top: 2,
+            crop_right: 6,
+            crop_bottom: 6,
+        };
+        let frame = planes.to_rgba().expect("I420 conversion must succeed");
         assert_eq!((frame.width(), frame.height()), (4, 4));
 
         let mut packed_y = Vec::new();
         for row in 2..6 {
             for col in 2..6 {
-                packed_y.push(u8::try_from(20 + row * 12 + col).unwrap());
+                packed_y.push(y[row * stride + col]);
             }
         }
         let mut packed_u = Vec::new();
         let mut packed_v = Vec::new();
         for row in 1..3 {
             for col in 1..3 {
-                packed_u.push(u8::try_from(110 + row * 15 + col).unwrap());
-                packed_v.push(u8::try_from(160 + row * 15 + col).unwrap());
+                packed_u.push(u[row * uv_stride + col]);
+                packed_v.push(v[row * uv_stride + col]);
             }
         }
-        let mut expected = vec![0u8; 4 * 4 * 4];
-        let image = yuv::YuvPlanarImage {
-            y_plane: &packed_y,
-            y_stride: 4,
-            u_plane: &packed_u,
-            u_stride: 2,
-            v_plane: &packed_v,
-            v_stride: 2,
-            width: 4,
-            height: 4,
-        };
-        yuv::yuv420_to_rgba(
-            &image,
-            &mut expected,
-            4 * 4,
-            yuv::YuvRange::Full,
-            yuv::YuvStandardMatrix::Bt709,
-        )
-        .expect("reference conversion must succeed");
+        let expected = i420_reference(&packed_y, &packed_u, &packed_v, 4, 4);
         assert_eq!(frame.data(), expected.as_slice());
+
+        let planes_frame = planes.to_yuv420().expect("I420 YUV420 conversion must succeed");
+        assert_eq!((planes_frame.width(), planes_frame.height()), (4, 4));
+        assert_eq!(planes_frame.luma_row(0), Some(&[46, 47, 48, 49][..]));
+        assert_eq!(planes_frame.u_row(0), Some(&[126, 127][..]));
+        assert_eq!(planes_frame.v_row(0), Some(&[176, 177][..]));
+        assert_eq!(planes_frame.v_row(1), Some(&[191, 192][..]));
     }
 
     #[test]
-    fn i420_with_stride_padding_and_crop_yields_yuv420_planes() {
-        let stride = 12usize;
-        let slice_height = 10usize;
-        let uv_stride = stride / 2;
-        let layout = layout(
-            8,
-            8,
-            layout_stride(stride),
-            layout_stride(slice_height),
-            COLOR_FORMAT_YUV420_PLANAR,
-            2,
-            2,
-            5,
-            5,
-        );
-        let y_size = stride * slice_height;
-        let chroma_size = uv_stride * (slice_height / 2);
-        let mut buffer = vec![0u8; y_size + chroma_size * 2];
-        for row in 0..slice_height {
-            for col in 0..stride {
-                buffer[row * stride + col] = u8::try_from(20 + row * 12 + col).unwrap();
+    fn planar_with_pixel_stride_two_and_separate_planes_converts_and_yields_yuv420() {
+        let y_stride = 12usize;
+        let y_height = 10usize;
+        let mut y = vec![0u8; y_stride * y_height];
+        for row in 0..y_height {
+            for col in 0..y_stride {
+                y[row * y_stride + col] = u8::try_from(25 + row * 13 + col).unwrap();
             }
         }
-        for row in 0..slice_height / 2 {
-            for col in 0..uv_stride {
-                buffer[y_size + row * uv_stride + col] = u8::try_from(110 + row * 15 + col).unwrap();
-                buffer[y_size + chroma_size + row * uv_stride + col] =
-                    u8::try_from(160 + row * 15 + col).unwrap();
+        let chroma_stride = 10usize;
+        let u_pixel_stride = 2usize;
+        let v_pixel_stride = 2usize;
+        let mut u = vec![0u8; chroma_stride * 5];
+        let mut v = vec![0u8; chroma_stride * 5];
+        for row in 0..5 {
+            for col in 0..chroma_stride {
+                u[row * chroma_stride + col] = u8::try_from(40 + row * 7 + col).unwrap();
+                v[row * chroma_stride + col] = u8::try_from(90 + row * 9 + col).unwrap();
             }
         }
-
-        let frame = layout.to_yuv420(&buffer).expect("I420 YUV420 conversion must succeed");
+        let planes = YuvPlanes {
+            y: &y,
+            y_stride,
+            uv_stride: 0,
+            chroma: ChromaLayout::Planar {
+                u: &u,
+                v: &v,
+                u_stride: chroma_stride,
+                v_stride: chroma_stride,
+                u_pixel_stride,
+                v_pixel_stride,
+            },
+            crop_left: 2,
+            crop_top: 2,
+            crop_right: 6,
+            crop_bottom: 6,
+        };
+        let frame = planes.to_rgba().expect("strided planar conversion must succeed");
         assert_eq!((frame.width(), frame.height()), (4, 4));
-        assert_eq!(frame.luma_row(0), Some(&[46, 47, 48, 49][..]));
-        assert_eq!(frame.u_row(0), Some(&[126, 127][..]));
-        assert_eq!(frame.v_row(0), Some(&[176, 177][..]));
-        assert_eq!(frame.v_row(1), Some(&[191, 192][..]));
+
+        let mut packed_y = Vec::new();
+        for row in 2..6 {
+            for col in 2..6 {
+                packed_y.push(y[row * y_stride + col]);
+            }
+        }
+        let mut packed_u = Vec::new();
+        let mut packed_v = Vec::new();
+        for row in 1..3 {
+            for col in 1..3 {
+                packed_u.push(u[row * chroma_stride + col * u_pixel_stride]);
+                packed_v.push(v[row * chroma_stride + col * v_pixel_stride]);
+            }
+        }
+        let expected = i420_reference(&packed_y, &packed_u, &packed_v, 4, 4);
+        assert_eq!(frame.data(), expected.as_slice());
+
+        let planes_frame = planes
+            .to_yuv420()
+            .expect("strided planar YUV420 conversion must succeed");
+        assert_eq!((planes_frame.width(), planes_frame.height()), (4, 4));
+        assert_eq!(planes_frame.luma_row(0), Some(&packed_y[..4]));
+        assert_eq!(planes_frame.u_row(0), Some(&packed_u[..2]));
+        assert_eq!(planes_frame.v_row(1), Some(&packed_v[2..4]));
     }
 
     #[test]
-    fn unsupported_color_format_is_a_fatal_error() {
-        let buffer = vec![0u8; 64];
-        let layout = layout(4, 4, 4, 4, 2135039824, 0, 0, 3, 3);
-        let error = layout.to_rgba(&buffer).expect_err("unsupported format must be rejected");
+    fn fatal_error_is_recognized() {
+        let error = fatal_error("boom");
         assert!(is_fatal_decode_error(&error));
     }
 }
