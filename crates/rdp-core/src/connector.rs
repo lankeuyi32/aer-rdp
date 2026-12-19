@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ironrdp_connector::connection_activation::ConnectionActivationState;
 use ironrdp_connector::{
@@ -10,10 +10,12 @@ use ironrdp_connector::{
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_echo::client::EchoClient;
-use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
-use ironrdp_egfx::decode::{H264Decoder, OpenH264Decoder};
+use ironrdp_egfx::client::{BitmapUpdate, GraphicsPipelineClient, GraphicsPipelineHandler};
+use ironrdp_egfx::decode::{
+    DecodedFrame, DecoderResult, H264Decoder, OpenH264Decoder, Yuv420Frame,
+};
 use ironrdp_egfx::pdu::{
-    CapabilitiesV8Flags, CapabilitiesV81Flags, CapabilitySet as EgfxCapabilitySet,
+    CapabilitiesV8Flags, CapabilitiesV81Flags, CapabilitySet as EgfxCapabilitySet, Codec1Type,
 };
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
 use ironrdp_pdu::nego::{FailureCode, SecurityProtocol};
@@ -74,11 +76,86 @@ impl GraphicsPipelineHandler for AerEgfxHandler {
             ],
         }
     }
+
+    fn on_capabilities_confirmed(&mut self, caps: &EgfxCapabilitySet) {
+        let version = match caps {
+            EgfxCapabilitySet::V8 { .. } => 80,
+            EgfxCapabilitySet::V8_1 { .. } => 81,
+            EgfxCapabilitySet::V10 { .. } => 100,
+            EgfxCapabilitySet::V10_1 => 101,
+            EgfxCapabilitySet::V10_2 { .. } => 102,
+            EgfxCapabilitySet::V10_3 { .. } => 103,
+            EgfxCapabilitySet::V10_4 { .. } => 104,
+            EgfxCapabilitySet::V10_5 { .. } => 105,
+            EgfxCapabilitySet::V10_6 { .. } | EgfxCapabilitySet::V10_6Err { .. } => 106,
+            EgfxCapabilitySet::V10_7 { .. } => 107,
+        };
+        info!(version, "EGFX capabilities confirmed");
+        crate::stats::record_egfx_version(version);
+    }
+
+    fn on_bitmap_updated(&mut self, update: &BitmapUpdate) {
+        use crate::stats::stat;
+        crate::stats::record_egfx_update(match update.codec_id {
+            Codec1Type::Avc420 => stat::UPDATES_AVC420,
+            Codec1Type::Avc444 | Codec1Type::Avc444v2 => stat::UPDATES_AVC444,
+            Codec1Type::ClearCodec => stat::UPDATES_CLEARCODEC,
+            Codec1Type::Planar => stat::UPDATES_PLANAR,
+            Codec1Type::RemoteFx => stat::UPDATES_REMOTEFX,
+            Codec1Type::Uncompressed => stat::UPDATES_PROGRESSIVE,
+            Codec1Type::Alpha => return,
+        });
+    }
+
+    fn on_frame_complete(&mut self, _frame_id: u32) {
+        crate::stats::record_egfx_frame();
+    }
 }
 
-fn create_openh264_decoder() -> Option<Box<dyn H264Decoder>> {
+/// Wraps OpenH264 to time decodes and to choose the color conversion path.
+///
+/// When a decoder reports YUV 4:2:0 support, `ironrdp-egfx` converts every AVC420 picture to
+/// RGBA one pixel at a time in scalar code. Only AVC444 needs those planes, so AVC420-only
+/// modes report no support and get OpenH264's SIMD conversion instead.
+struct AerH264Decoder {
+    inner: OpenH264Decoder,
+    yuv420: bool,
+}
+
+impl H264Decoder for AerH264Decoder {
+    fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+        let started = Instant::now();
+        let frame = self.inner.decode(data);
+        crate::stats::record_h264_decode(started.elapsed());
+        frame
+    }
+
+    fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
+        let started = Instant::now();
+        let picture = self.inner.decode_yuv420(data);
+        crate::stats::record_h264_decode(started.elapsed());
+        picture
+    }
+
+    fn supports_yuv420(&self) -> bool {
+        self.yuv420
+    }
+
+    fn wait_until_ready(&mut self) -> bool {
+        self.inner.wait_until_ready()
+    }
+
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+}
+
+fn create_h264_decoder(bandwidth_mode: BandwidthMode) -> Option<Box<dyn H264Decoder>> {
     match OpenH264Decoder::new() {
-        Ok(dec) => Some(Box::new(dec)),
+        Ok(inner) => Some(Box::new(AerH264Decoder {
+            inner,
+            yuv420: matches!(bandwidth_mode, BandwidthMode::HighQuality),
+        })),
         Err(err) => {
             warn!(error = %err, "failed to initialize bundled OpenH264 decoder");
             None
@@ -89,7 +166,7 @@ fn create_openh264_decoder() -> Option<Box<dyn H264Decoder>> {
 pub fn build_egfx_client(bandwidth_mode: BandwidthMode) -> GraphicsPipelineClient {
     GraphicsPipelineClient::new(
         Box::new(AerEgfxHandler { bandwidth_mode }),
-        create_openh264_decoder(),
+        create_h264_decoder(bandwidth_mode),
     )
 }
 
@@ -225,7 +302,11 @@ fn build_connector_config(
         performance_flags,
         license_cache: None,
         timezone_info: TimezoneInfo::default(),
-        compression_type: Some(CompressionType::K64),
+        compression_type: if matches!(config.bandwidth_mode, BandwidthMode::HighQuality) {
+            None
+        } else {
+            Some(CompressionType::K64)
+        },
         enable_server_pointer: config.enable_server_pointer,
         pointer_software_rendering: config.pointer_software_rendering,
         multitransport_flags: None,
@@ -545,6 +626,7 @@ mod tests {
         assert_eq!(bmp_hq.color_depth, 32);
         assert!(bmp_hq.lossy_compression);
         assert_eq!(cfg_hq.connection_type, ConnectionType::Lan);
+        assert_eq!(cfg_hq.compression_type, None);
         assert!(
             cfg_hq
                 .performance_flags

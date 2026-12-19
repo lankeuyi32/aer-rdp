@@ -198,6 +198,7 @@ pub struct PublishedFramebuffer {
     height: u16,
     rgba: Vec<u8>,
     ready: bool,
+    direct_size: Option<(u16, u16)>,
     pending: DirtyRegions,
 }
 
@@ -210,6 +211,7 @@ impl PublishedFramebuffer {
             height: h,
             rgba: vec![0u8; usize::from(w) * usize::from(h) * 4],
             ready: false,
+            direct_size: None,
             pending: DirtyRegions::default(),
         }
     }
@@ -223,6 +225,7 @@ impl PublishedFramebuffer {
             self.rgba.clear();
             self.rgba.resize(usize::from(w) * usize::from(h) * 4, 0);
             self.ready = false;
+            self.direct_size = None;
             self.pending.clear();
         }
     }
@@ -235,12 +238,61 @@ impl PublishedFramebuffer {
         self.height
     }
 
+    pub fn is_ready(&self) -> bool {
+        self.ready
+    }
+
     pub fn data(&self) -> &[u8] {
         &self.rgba
     }
 
     pub fn sha256_hex(&self) -> String {
         cert_sha256_hex(&self.rgba)
+    }
+
+    pub(crate) fn matches_direct_frame(&self, width: u16, height: u16) -> bool {
+        !self.ready && self.direct_size == Some((width, height))
+    }
+
+    /// Records a frame handled directly by a retaining sink without copying pixels.
+    /// Marks the fallback buffer unready so any later fallback triggers a full-frame copy.
+    pub(crate) fn note_direct_frame(&mut self, width: u16, height: u16) -> Option<DirtyRect> {
+        let changed = self.direct_size != Some((width, height));
+        self.direct_size = Some((width, height));
+        self.ready = false;
+        self.pending.clear();
+        changed.then_some(DirtyRect {
+            x: 0,
+            y: 0,
+            w: width,
+            h: height,
+        })
+    }
+
+    /// Populates the fallback buffer with a complete frame only when it is currently unready.
+    pub(crate) fn commit_full_if_unready(&mut self, width: u16, height: u16, rgba: &[u8]) {
+        let Some(expected) = usize::from(width)
+            .checked_mul(usize::from(height))
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return;
+        };
+        if self.ready || width == 0 || height == 0 || rgba.len() < expected {
+            return;
+        }
+        let full = DirtyRect {
+            x: 0,
+            y: 0,
+            w: width,
+            h: height,
+        };
+        self.commit_rgba_slice(width, height, &rgba[..expected], full);
+        if self.width == width && self.height == height && self.rgba.len() == expected {
+            self.ready = true;
+            self.direct_size = None;
+            self.pending.clear();
+            self.pending.add(full);
+        }
     }
 
     /// Publishes a batch atomically and returns the full-frame damage on initial paint or resize.
@@ -250,6 +302,7 @@ impl PublishedFramebuffer {
         dirty: &[DirtyRect],
     ) -> Option<DirtyRect> {
         debug_assert!(!dirty.is_empty());
+        self.direct_size = None;
         if !self.ready || self.width != src.width() || self.height != src.height() {
             let full = DirtyRect {
                 x: 0,

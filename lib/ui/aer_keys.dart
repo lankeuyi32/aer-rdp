@@ -123,6 +123,8 @@ abstract final class AerKeys {
       ValueKey<String>('special_key_bar_keyboard_toggle');
   static const ValueKey<String> specialKeyBarExpandToggle =
       ValueKey<String>('special_key_bar_expand_toggle');
+  static const ValueKey<String> specialKeyBarStatsToggle =
+      ValueKey<String>('special_key_bar_stats_toggle');
   static const ValueKey<String> specialKeyBarExpandedPanel =
       ValueKey<String>('special_key_bar_expanded_panel');
 }

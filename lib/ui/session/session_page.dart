@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' show FlutterView;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -11,12 +12,15 @@ import '../../services/android_session_service.dart';
 import '../../services/android_video_texture_service.dart';
 import '../../services/audio_sink_controller.dart';
 import '../../services/cert_trust_store.dart';
+import '../../services/ime_visibility_service.dart';
 import '../../services/rdp_session_client.dart';
 import '../../services/rust_rdp_session_client.dart';
 import '../../services/scancode_mapper.dart';
+import '../../services/session_stats_service.dart';
 import '../aer_keys.dart';
 import 'auth_prompt_dialog.dart';
 import 'cert_trust_dialog.dart';
+import 'perf_hud.dart';
 import 'session_canvas.dart';
 import 'special_key_bar.dart';
 import 'viewport_controller.dart';
@@ -80,10 +84,20 @@ class _SessionPageState extends State<SessionPage>
   int _videoTextureGeneration = 0;
   int _touchResetEpoch = 0;
 
+  static const Duration _imeOpenGracePeriod = Duration(milliseconds: 250);
+
   late InputMode _inputMode;
   bool _keyboardVisible = false;
   bool _imeActuallyOpened = false;
+  double _imeBaselineBottomDp = 0.0;
+  double _imePeakBottomDp = 0.0;
+  double _lastBottomInsetDp = 0.0;
+  bool _imeWasCollapsedOnOpen = true;
+  DateTime? _imeOpenRequestedAt;
+  bool _nativeImeSeenSinceOpen = false;
+  FlutterView? _flutterView;
   bool _shortcutTrayExpanded = false;
+  bool _perfHudVisible = false;
   DateTime? _lastBackPressAt;
 
   String? _hudBannerText;
@@ -105,6 +119,7 @@ class _SessionPageState extends State<SessionPage>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    ImeVisibilityService.setListener(_onNativeImeVisibilityChanged);
     unawaited(_setImmersiveMode(true));
     unawaited(_applyOrientationLock());
     unawaited(_applyPreferredFrameRate(widget.profile.displayConfig.targetFps));
@@ -288,6 +303,7 @@ class _SessionPageState extends State<SessionPage>
   @override
   void dispose() {
     _hudBannerTimer?.cancel();
+    ImeVisibilityService.setListener(null);
     WidgetsBinding.instance.removeObserver(this);
     if (!_endedCalled) _leaveSessionPresentation();
     unawaited(_stopKeepAlive());
@@ -302,27 +318,88 @@ class _SessionPageState extends State<SessionPage>
     super.dispose();
   }
 
-  @override
-  void didChangeMetrics() {
-    super.didChangeMetrics();
-    if (!mounted) return;
-    final views = WidgetsBinding.instance.platformDispatcher.views;
-    if (views.isEmpty) return;
-    final double bottomInsetPx = views.first.viewInsets.bottom;
-    if (bottomInsetPx > 80.0) {
-      _imeActuallyOpened = true;
-    } else if (_keyboardVisible && _imeActuallyOpened && bottomInsetPx <= 10.0) {
-      // Soft keyboard was dismissed via Android Back gesture or IME hide button.
-      _imeActuallyOpened = false;
-      _closeTextInput();
+  double _currentBottomInsetDp() {
+    final FlutterView? view =
+        _flutterView ??
+        (WidgetsBinding.instance.platformDispatcher.views.isNotEmpty
+            ? WidgetsBinding.instance.platformDispatcher.views.first
+            : null);
+    if (view == null) return 0.0;
+    final double dpr = view.devicePixelRatio > 0 ? view.devicePixelRatio : 1.0;
+    return view.viewInsets.bottom / dpr;
+  }
+
+  bool _isInImeOpenGracePeriod() {
+    final DateTime? openedAt = _imeOpenRequestedAt;
+    if (openedAt == null) return false;
+    return DateTime.now().difference(openedAt) < _imeOpenGracePeriod;
+  }
+
+  bool _isImeCollapsed(double bottomInsetDp) =>
+      _imeActuallyOpened &&
+      !_isInImeOpenGracePeriod() &&
+      bottomInsetDp <= _imeBaselineBottomDp + 64.0 &&
+      bottomInsetDp < _imePeakBottomDp * 0.5;
+
+  void _syncKeyboardDismissed({bool restoreFocusAndImmersive = true}) {
+    _imeActuallyOpened = false;
+    _imePeakBottomDp = 0.0;
+    _imeOpenRequestedAt = null;
+    _closeTextInput();
+    if (_keyboardVisible && mounted) {
       setState(() {
         _keyboardVisible = false;
         _touchResetEpoch++;
       });
+    } else {
+      _keyboardVisible = false;
+    }
+    if (restoreFocusAndImmersive && mounted) {
       if (!_focusNode.hasFocus) {
         _focusNode.requestFocus();
       }
       unawaited(_setImmersiveMode(true));
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _flutterView = View.maybeOf(context);
+  }
+
+  @override
+  void didChangeMetrics() {
+    super.didChangeMetrics();
+    if (!mounted) return;
+    final double bottomInsetDp = _currentBottomInsetDp();
+    final double prevInsetDp = _lastBottomInsetDp;
+    _lastBottomInsetDp = bottomInsetDp;
+    if (!_keyboardVisible) {
+      if (bottomInsetDp <= 80.0) {
+        _imeBaselineBottomDp = bottomInsetDp;
+      }
+      return;
+    }
+    if (!_imeActuallyOpened &&
+        bottomInsetDp <= 80.0 &&
+        bottomInsetDp < _imeBaselineBottomDp) {
+      // Track shrinking transient navigation bars (e.g. 48dp -> 0dp) so compact
+      // landscape IMEs still cross the open threshold.
+      _imeBaselineBottomDp = bottomInsetDp;
+    }
+    final bool inGrace = _isInImeOpenGracePeriod();
+    if (bottomInsetDp >= _imeBaselineBottomDp + 100.0 &&
+        (_imeWasCollapsedOnOpen || !inGrace || bottomInsetDp > prevInsetDp)) {
+      _imeActuallyOpened = true;
+    }
+    if (_imeActuallyOpened && bottomInsetDp > _imePeakBottomDp) {
+      _imePeakBottomDp = bottomInsetDp;
+    }
+    if (_isImeCollapsed(bottomInsetDp)) {
+      // Soft keyboard was dismissed via Android Back gesture or IME hide button,
+      // even if a transient navigation bar inset (~48dp) remains briefly.
+      _syncKeyboardDismissed();
     }
   }
 
@@ -335,7 +412,9 @@ class _SessionPageState extends State<SessionPage>
       unawaited(_releaseAllKeysAndModifiers());
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
-      if (mounted) {
+      if (_keyboardVisible) {
+        _syncKeyboardDismissed(restoreFocusAndImmersive: false);
+      } else if (mounted) {
         setState(() => _touchResetEpoch++);
       }
       unawaited(_releaseAllKeysAndModifiers());
@@ -700,22 +779,49 @@ class _SessionPageState extends State<SessionPage>
     return KeyEventResult.handled;
   }
 
-  void _toggleKeyboard() {
-    final bool next = !_keyboardVisible;
-    setState(() {
-      _keyboardVisible = next;
-      _touchResetEpoch++;
-    });
-    if (next) {
+  void _onNativeImeVisibilityChanged(bool visible) {
+    if (!mounted || !_keyboardVisible) return;
+    if (visible) {
+      _nativeImeSeenSinceOpen = true;
+      _imeActuallyOpened = true;
+    } else if (_nativeImeSeenSinceOpen || !_isInImeOpenGracePeriod()) {
+      // Floating/split IMEs hide without changing the bottom inset.
+      _syncKeyboardDismissed();
+    }
+  }
+
+  Future<void> _toggleKeyboard() async {
+    bool nativeHidden = false;
+    if (_keyboardVisible && ImeVisibilityService.isSupported) {
+      final bool? nativeVisible = await ImeVisibilityService.isImeVisible();
+      if (!mounted) return;
+      nativeHidden = nativeVisible == false && !_isInImeOpenGracePeriod();
+    }
+    final double bottomInsetDp = _currentBottomInsetDp();
+    final bool imeDisconnected =
+        _textInputConnection == null || !_textInputConnection!.attached;
+    final bool shouldReopen =
+        _keyboardVisible &&
+        (nativeHidden || imeDisconnected || _isImeCollapsed(bottomInsetDp));
+    if (!_keyboardVisible || shouldReopen) {
+      if (shouldReopen) {
+        // Recreate the connection when the system dismissed the IME silently.
+        _closeTextInput();
+      }
+      _imeBaselineBottomDp = bottomInsetDp <= 80.0 ? bottomInsetDp : 0.0;
+      _imePeakBottomDp = 0.0;
+      _lastBottomInsetDp = bottomInsetDp;
+      _imeWasCollapsedOnOpen = bottomInsetDp <= 80.0;
       _imeActuallyOpened = false;
+      _nativeImeSeenSinceOpen = false;
+      _imeOpenRequestedAt = DateTime.now();
+      setState(() {
+        _keyboardVisible = true;
+        _touchResetEpoch++;
+      });
       _openTextInput();
     } else {
-      _imeActuallyOpened = false;
-      _closeTextInput();
-      if (!_focusNode.hasFocus) {
-        _focusNode.requestFocus();
-      }
-      unawaited(_setImmersiveMode(true));
+      _syncKeyboardDismissed();
     }
   }
 
@@ -857,16 +963,11 @@ class _SessionPageState extends State<SessionPage>
   @override
   void connectionClosed() {
     _textInputConnection = null;
-    _imeActuallyOpened = false;
-    if (_keyboardVisible && mounted) {
-      setState(() {
-        _keyboardVisible = false;
-        _touchResetEpoch++;
-      });
-      if (!_focusNode.hasFocus) {
-        _focusNode.requestFocus();
-      }
-      unawaited(_setImmersiveMode(true));
+    if (_keyboardVisible) {
+      _syncKeyboardDismissed();
+    } else {
+      _imeActuallyOpened = false;
+      _imePeakBottomDp = 0.0;
     }
   }
 
@@ -912,16 +1013,7 @@ class _SessionPageState extends State<SessionPage>
           });
         } else if (_keyboardVisible) {
           _lastBackPressAt = null;
-          _imeActuallyOpened = false;
-          _closeTextInput();
-          setState(() {
-            _keyboardVisible = false;
-            _touchResetEpoch++;
-          });
-          if (!_focusNode.hasFocus) {
-            _focusNode.requestFocus();
-          }
-          unawaited(_setImmersiveMode(true));
+          _syncKeyboardDismissed();
         } else {
           final now = DateTime.now();
           if (_lastBackPressAt != null &&
@@ -1072,7 +1164,7 @@ class _SessionPageState extends State<SessionPage>
                           unawaited(_sendSpecialKey(s)),
                       onCtrlAltDel: () => unawaited(_sendCtrlAltDel()),
                       onSendCombo: (combo) => unawaited(_sendKeyCombo(combo)),
-                      onToggleKeyboard: _toggleKeyboard,
+                      onToggleKeyboard: () => unawaited(_toggleKeyboard()),
                       onToggleExpanded: () {
                         setState(() {
                           _shortcutTrayExpanded = !_shortcutTrayExpanded;
@@ -1080,8 +1172,23 @@ class _SessionPageState extends State<SessionPage>
                         });
                       },
                       onDisconnect: () => unawaited(_disconnect()),
+                      statsVisible: _perfHudVisible,
+                      onToggleStats: SessionStatsService.isSupported
+                          ? () => setState(
+                              () => _perfHudVisible = !_perfHudVisible,
+                            )
+                          : null,
                     ),
                   ),
+                  if (_perfHudVisible)
+                    Positioned(
+                      top: safePadding.top + 8,
+                      left: safePadding.left + 8,
+                      child: PerfHud(
+                        remoteWidth: _viewportController.remoteWidth,
+                        remoteHeight: _viewportController.remoteHeight,
+                      ),
+                    ),
                 ],
               );
             },

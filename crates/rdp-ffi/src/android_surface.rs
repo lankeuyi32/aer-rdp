@@ -1,9 +1,14 @@
 use std::ffi::c_void;
 use std::mem::{MaybeUninit, offset_of, size_of};
 use std::ptr;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::thread;
+use std::time::Instant;
 
-use rdp_core::{FramePresentSink, latest_published_frame, set_global_frame_present_sink};
+use rdp_core::stats::{record_frame_dropped, record_frame_presented, session_stat};
+use rdp_core::{
+    FramePresentSink, active_session_id, latest_published_frame, set_global_frame_present_sink,
+};
 
 const WINDOW_FORMAT_RGBA_8888: i32 = 1;
 
@@ -52,7 +57,7 @@ struct NativeWindowState {
     configured_size: Option<(i32, i32)>,
 }
 
-// The acquired reference can cross threads. The sink mutex serializes all access.
+// The acquired reference can cross threads. The window mutex serializes all access.
 unsafe impl Send for NativeWindowState {}
 
 impl Drop for NativeWindowState {
@@ -127,14 +132,22 @@ unsafe fn copy_rgba_rows(
     let Some(destination_stride) = (buffer.stride as usize).checked_mul(4) else {
         return false;
     };
-    if destination_stride
-        .checked_mul(rows)
-        .is_none_or(|len| len > isize::MAX as usize)
-    {
+    let Some(total_dst_bytes) = destination_stride.checked_mul(rows) else {
+        return false;
+    };
+    if total_dst_bytes > isize::MAX as usize {
         return false;
     }
 
     let destination = buffer.bits.cast::<u8>();
+    if source_stride == destination_stride && row_bytes == source_stride {
+        // SAFETY: Tightly packed matching strides allow a single contiguous copy.
+        unsafe {
+            ptr::copy_nonoverlapping(rgba.as_ptr(), destination, row_bytes * rows);
+        }
+        return true;
+    }
+
     for (row, source) in rgba.chunks_exact(source_stride).take(rows).enumerate() {
         // SAFETY: The locked buffer supplies the destination dimensions and stride.
         // Each copy stays within one row, and the RGBA source is a separate allocation.
@@ -149,25 +162,253 @@ unsafe fn copy_rgba_rows(
     true
 }
 
+struct FrameSlot {
+    width: u16,
+    height: u16,
+    generation: u64,
+    rgba: Vec<u8>,
+}
+
+#[derive(Default)]
+struct PresentQueue {
+    has_window: bool,
+    worker_alive: bool,
+    generation: u64,
+    session_id: Option<u64>,
+    staging: Option<Arc<FrameSlot>>,
+    staging_dirty: bool,
+    redraw_requested: bool,
+    in_flight: Option<Arc<FrameSlot>>,
+    last_presented: Option<Arc<FrameSlot>>,
+    recycle: Option<Vec<u8>>,
+}
+
+/// Lock ordering invariant: never acquire `window` while holding `queue`.
 struct AndroidSurfaceSink {
     window: Mutex<Option<NativeWindowState>>,
+    queue: Mutex<PresentQueue>,
+    wake: Condvar,
+}
+
+impl AndroidSurfaceSink {
+    fn new() -> Arc<Self> {
+        let sink = Arc::new(Self {
+            window: Mutex::new(None),
+            queue: Mutex::new(PresentQueue::default()),
+            wake: Condvar::new(),
+        });
+        let worker = Arc::clone(&sink);
+        if thread::Builder::new()
+            .name("aer-rdp-present".to_owned())
+            .spawn(move || worker.present_loop())
+            .is_ok()
+            && let Ok(mut q) = sink.queue.lock()
+        {
+            q.worker_alive = true;
+        }
+        sink
+    }
+
+    fn present_loop(self: Arc<Self>) {
+        loop {
+            let frame = {
+                let Ok(mut q) = self.queue.lock() else {
+                    return;
+                };
+                while !q.has_window || (!q.staging_dirty && !q.redraw_requested) {
+                    let Ok(guard) = self.wake.wait(q) else {
+                        return;
+                    };
+                    q = guard;
+                }
+                let picked = if q.staging_dirty {
+                    q.staging_dirty = false;
+                    q.redraw_requested = false;
+                    q.staging.take()
+                } else {
+                    q.redraw_requested = false;
+                    q.last_presented.take()
+                };
+                q.in_flight = picked.clone();
+                picked
+            };
+
+            let Some(frame) = frame else {
+                continue;
+            };
+
+            if let Ok(mut window) = self.window.lock() {
+                // Re-check `generation` under `window -> queue` lock ordering so a
+                // frame dequeued before a detach/session-switch is never flashed onto
+                // a newly attached surface.
+                let still_current = self
+                    .queue
+                    .lock()
+                    .ok()
+                    .is_some_and(|q| q.has_window && q.generation == frame.generation);
+                if still_current && let Some(w) = window.as_mut() {
+                    let started = Instant::now();
+                    let presented = w.present_rgba(frame.width, frame.height, &frame.rgba);
+                    record_frame_presented(started.elapsed(), presented);
+                }
+            }
+
+            if let Ok(mut q) = self.queue.lock() {
+                if q.in_flight
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &frame))
+                {
+                    q.in_flight = None;
+                }
+                if frame.generation == q.generation {
+                    if let Some(old) = q.last_presented.replace(frame)
+                        && let Ok(old_slot) = Arc::try_unwrap(old)
+                    {
+                        q.recycle = Some(old_slot.rgba);
+                    }
+                } else if q.session_id.is_some()
+                    && let Ok(slot) = Arc::try_unwrap(frame)
+                {
+                    q.recycle = Some(slot.rgba);
+                }
+            }
+        }
+    }
+
+    fn enqueue_frame(&self, width: u16, height: u16, rgba: &[u8]) -> bool {
+        let Some(expected) = usize::from(width)
+            .checked_mul(usize::from(height))
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return false;
+        };
+        if width == 0 || height == 0 || rgba.len() < expected {
+            return false;
+        }
+
+        let current_session = active_session_id();
+        let Ok(mut q) = self.queue.lock() else {
+            return false;
+        };
+        if !q.has_window || !q.worker_alive {
+            return false;
+        }
+        if q.session_id != current_session {
+            q.generation = q.generation.wrapping_add(1);
+            q.session_id = current_session;
+            q.staging_dirty = false;
+            q.redraw_requested = false;
+            q.last_presented = None;
+        }
+        if q.staging_dirty {
+            record_frame_dropped();
+        }
+
+        let mut buf = q
+            .staging
+            .take()
+            .and_then(|arc| Arc::try_unwrap(arc).ok())
+            .map(|slot| slot.rgba)
+            .or_else(|| q.recycle.take())
+            .unwrap_or_default();
+        buf.clear();
+        buf.extend_from_slice(&rgba[..expected]);
+
+        let generation = q.generation;
+        q.staging = Some(Arc::new(FrameSlot {
+            width,
+            height,
+            generation,
+            rgba: buf,
+        }));
+        q.staging_dirty = true;
+        self.wake.notify_one();
+        true
+    }
+
+    /// Seeds a newly attached surface with a fallback snapshot only if the session is still
+    /// active and no live frame has been queued or presented yet.
+    fn seed_snapshot_if_empty(&self, session_id: u64, width: u16, height: u16, rgba: Vec<u8>) {
+        let Some(expected) = usize::from(width)
+            .checked_mul(usize::from(height))
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return;
+        };
+        if width == 0 || height == 0 || rgba.len() < expected {
+            return;
+        }
+        if active_session_id() != Some(session_id) {
+            return;
+        }
+        let Ok(mut q) = self.queue.lock() else {
+            return;
+        };
+        if !q.has_window
+            || !q.worker_alive
+            || q.session_id != Some(session_id)
+            || q.staging.is_some()
+            || q.in_flight
+                .as_ref()
+                .is_some_and(|slot| slot.generation == q.generation)
+            || q.last_presented.is_some()
+        {
+            return;
+        }
+        let generation = q.generation;
+        q.staging = Some(Arc::new(FrameSlot {
+            width,
+            height,
+            generation,
+            rgba,
+        }));
+        q.staging_dirty = true;
+        self.wake.notify_one();
+    }
 }
 
 impl FramePresentSink for AndroidSurfaceSink {
     fn present_rgba(&self, width: u16, height: u16, rgba: &[u8]) -> bool {
-        self.window.lock().ok().is_some_and(|mut window| {
-            window
-                .as_mut()
-                .is_some_and(|window| window.present_rgba(width, height, rgba))
-        })
+        self.enqueue_frame(width, height, rgba)
+    }
+
+    fn retains_latest_frame(&self) -> bool {
+        true
+    }
+
+    fn latest_frame(&self) -> Option<(u16, u16, Vec<u8>)> {
+        let q = self.queue.lock().ok()?;
+        let in_flight = q
+            .in_flight
+            .as_ref()
+            .filter(|slot| slot.generation == q.generation);
+        let slot = if q.staging_dirty {
+            q.staging
+                .as_ref()
+                .or(in_flight)
+                .or(q.last_presented.as_ref())
+        } else {
+            in_flight
+                .or(q.last_presented.as_ref())
+                .or(q.staging.as_ref())
+        }?;
+        Some((slot.width, slot.height, slot.rgba.clone()))
+    }
+
+    fn clear_latest_frame(&self) {
+        if let Ok(mut q) = self.queue.lock() {
+            q.generation = q.generation.wrapping_add(1);
+            q.session_id = None;
+            q.staging_dirty = false;
+            q.redraw_requested = false;
+            q.staging = None;
+            q.last_presented = None;
+            q.recycle = None;
+        }
     }
 }
 
-static SURFACE_SINK: LazyLock<Arc<AndroidSurfaceSink>> = LazyLock::new(|| {
-    Arc::new(AndroidSurfaceSink {
-        window: Mutex::new(None),
-    })
-});
+static SURFACE_SINK: LazyLock<Arc<AndroidSurfaceSink>> = LazyLock::new(AndroidSurfaceSink::new);
 
 /// Attaches a Java Surface to the native frame presenter.
 ///
@@ -186,30 +427,69 @@ pub unsafe extern "C" fn Java_dev_aer_rdp_MainActivity_nativeAttachSurface(
         return 0;
     }
 
-    let Ok(mut current) = SURFACE_SINK.window.lock() else {
-        return 0;
+    // Force sink initialization before grabbing locks.
+    let sink: Arc<AndroidSurfaceSink> = (*SURFACE_SINK).clone();
+    let current_session = active_session_id();
+
+    let needs_fallback_snapshot = {
+        let Ok(mut current) = sink.window.lock() else {
+            return 0;
+        };
+        // SAFETY: JNI supplies the environment and Surface reference for this call.
+        let window = unsafe { ANativeWindow_fromSurface(env, surface) };
+        if window.is_null() {
+            return 0;
+        }
+
+        let mut state = NativeWindowState {
+            window,
+            configured_size: None,
+        };
+        if !state.configure(width, height) {
+            return 0;
+        }
+        *current = Some(state);
+
+        let Ok(mut q) = sink.queue.lock() else {
+            *current = None;
+            return 0;
+        };
+        if !q.worker_alive {
+            *current = None;
+            return 0;
+        }
+        if current_session.is_none() || q.session_id != current_session {
+            q.generation = q.generation.wrapping_add(1);
+            q.session_id = current_session;
+            q.staging_dirty = false;
+            q.redraw_requested = false;
+            q.staging = None;
+            q.last_presented = None;
+        }
+        q.has_window = true;
+        let has_retained = q.staging_dirty
+            || q.last_presented.is_some()
+            || q.in_flight
+                .as_ref()
+                .is_some_and(|slot| slot.generation == q.generation);
+        if has_retained {
+            q.redraw_requested = true;
+            sink.wake.notify_one();
+        }
+        !has_retained && q.worker_alive
     };
-    // SAFETY: JNI supplies the environment and Surface reference for this call.
-    let window = unsafe { ANativeWindow_fromSurface(env, surface) };
-    if window.is_null() {
-        return 0;
+
+    // Pull any fallback snapshot BEFORE registering as the global sink so a stale
+    // snapshot cannot overwrite a newer live frame published right after registration.
+    if needs_fallback_snapshot
+        && let Some(session_id) = current_session
+        && let Some((w, h, rgba)) = latest_published_frame()
+    {
+        sink.seed_snapshot_if_empty(session_id, w, h, rgba);
     }
 
-    let mut state = NativeWindowState {
-        window,
-        configured_size: None,
-    };
-    if !state.configure(width, height) {
-        return 0;
-    }
-    let state = current.insert(state);
-    let sink: Arc<dyn FramePresentSink> = (*SURFACE_SINK).clone();
-    set_global_frame_present_sink(Some(sink));
-
-    // Serialize the redraw with live presentations to keep a newer frame from being overwritten.
-    if let Some((width, height, rgba)) = latest_published_frame() {
-        state.present_rgba(width, height, &rgba);
-    }
+    let dyn_sink: Arc<dyn FramePresentSink> = sink.clone();
+    set_global_frame_present_sink(Some(dyn_sink));
     1
 }
 
@@ -222,8 +502,37 @@ pub unsafe extern "C" fn Java_dev_aer_rdp_MainActivity_nativeDetachSurface(
     _env: *mut c_void,
     _obj: *mut c_void,
 ) {
+    // 1. Stop accepting new frames before flushing the sink so a concurrent `publish`
+    //    cannot slip a newer frame in after `latest_frame()` is read and before buffers drop.
+    if let Ok(mut q) = SURFACE_SINK.queue.lock() {
+        q.has_window = false;
+    }
+    // 2. Unregister and flush the latest (including in-flight) frame to `PublishedFramebuffer`.
+    set_global_frame_present_sink(None);
+    // 3. Invalidate any in-flight generation and release all queued RGBA buffers.
+    if let Ok(mut q) = SURFACE_SINK.queue.lock() {
+        q.generation = q.generation.wrapping_add(1);
+        q.session_id = None;
+        q.staging_dirty = false;
+        q.redraw_requested = false;
+        q.staging = None;
+        q.last_presented = None;
+        q.recycle = None;
+    }
+    // 4. Release the native window after any active `present_rgba` finishes.
     if let Ok(mut current) = SURFACE_SINK.window.lock() {
-        set_global_frame_present_sink(None);
         *current = None;
     }
+}
+
+/// Reads one performance counter for the in-app overlay; see `rdp_core::stats::stat`.
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_dev_aer_rdp_MainActivity_nativeReadStat(
+    _env: *mut c_void,
+    _obj: *mut c_void,
+    id: i32,
+) -> i64 {
+    u32::try_from(id)
+        .map(|id| i64::try_from(session_stat(id)).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }

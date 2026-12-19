@@ -34,7 +34,7 @@ else
   bash scripts/build-rust-android.sh
 fi
 
-flutter pub get
-flutter analyze
-flutter test
+flutter pub get --enforce-lockfile
+flutter analyze --no-pub
+flutter test --no-pub
 flutter build apk "--$MODE" --target-platform android-arm64,android-x64
