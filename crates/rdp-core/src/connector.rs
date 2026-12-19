@@ -292,21 +292,27 @@ impl H264Decoder for AerH264Decoder {
 
 fn create_h264_decoder() -> Option<Box<dyn H264Decoder>> {
     #[cfg(target_os = "android")]
-    match AndroidMediaCodecDecoder::new() {
-        Ok(decoder) => {
-            info!("initialized Android MediaCodec hardware H.264 decoder");
-            return Some(Box::new(AerH264Decoder {
-                backend: H264Backend::MediaCodec {
-                    decoder,
-                    consecutive_failures: 0,
-                },
-            }));
-        }
-        Err(error) => {
-            warn!(
-                error = %error,
-                "failed to initialize Android MediaCodec H.264 decoder; falling back to OpenH264"
-            );
+    {
+        if hardware_h264_decode_enabled() {
+            match AndroidMediaCodecDecoder::new() {
+                Ok(decoder) => {
+                    info!("initialized Android MediaCodec hardware H.264 decoder");
+                    return Some(Box::new(AerH264Decoder {
+                        backend: H264Backend::MediaCodec {
+                            decoder,
+                            consecutive_failures: 0,
+                        },
+                    }));
+                }
+                Err(error) => {
+                    warn!(
+                        error = %error,
+                        "failed to initialize Android MediaCodec H.264 decoder; falling back to OpenH264"
+                    );
+                }
+            }
+        } else {
+            info!("using OpenH264 software H.264 decoder (hardware decode disabled)");
         }
     }
     match OpenH264Decoder::new() {
@@ -371,6 +377,16 @@ pub fn set_network_autodetect(enabled: bool) {
 
 pub fn network_autodetect_enabled() -> bool {
     NETWORK_AUTODETECT_ENABLED.load(Ordering::Relaxed)
+}
+
+static HARDWARE_H264_DECODE_ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub fn set_hardware_h264_decode(enabled: bool) {
+    HARDWARE_H264_DECODE_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn hardware_h264_decode_enabled() -> bool {
+    HARDWARE_H264_DECODE_ENABLED.load(Ordering::Relaxed)
 }
 
 fn resolve_connection_type(mode: BandwidthMode, autodetect: bool) -> ConnectionType {
@@ -769,6 +785,11 @@ mod tests {
     use ironrdp_pdu::gcc::ChannelName;
     use std::net::SocketAddr;
     use tokio::sync::Notify;
+
+    #[test]
+    fn hardware_h264_decode_enabled_by_default() {
+        assert!(hardware_h264_decode_enabled());
+    }
 
     #[test]
     fn connector_config_enables_egfx_rdp10_h264_and_bandwidth_modes() {

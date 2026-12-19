@@ -146,6 +146,7 @@ class DisplayConfig {
     this.maxBandwidthMbps = 15,
     this.stretchToFill = false,
     this.networkAutoDetect = false,
+    this.hardwareDecode = true,
   });
 
   factory DisplayConfig.fromJson(Map<String, Object?> json) {
@@ -163,6 +164,7 @@ class DisplayConfig {
       stretchToFill:
           json.containsKey('stretchToFill') ? json['stretchToFill'] as bool : true,
       networkAutoDetect: json['networkAutoDetect'] as bool? ?? false,
+      hardwareDecode: json['hardwareDecode'] as bool? ?? true,
     );
   }
 
@@ -179,6 +181,7 @@ class DisplayConfig {
   final int maxBandwidthMbps;
   final bool stretchToFill;
   final bool networkAutoDetect;
+  final bool hardwareDecode;
 
   BandwidthMode get effectiveProtocolBandwidth {
     if (bandwidthMode != BandwidthMode.custom) {
@@ -205,6 +208,7 @@ class DisplayConfig {
     int? maxBandwidthMbps,
     bool? stretchToFill,
     bool? networkAutoDetect,
+    bool? hardwareDecode,
   }) {
     return DisplayConfig(
       mode: mode ?? this.mode,
@@ -218,6 +222,7 @@ class DisplayConfig {
       maxBandwidthMbps: maxBandwidthMbps ?? this.maxBandwidthMbps,
       stretchToFill: stretchToFill ?? this.stretchToFill,
       networkAutoDetect: networkAutoDetect ?? this.networkAutoDetect,
+      hardwareDecode: hardwareDecode ?? this.hardwareDecode,
     );
   }
 
@@ -233,6 +238,7 @@ class DisplayConfig {
         'maxBandwidthMbps': maxBandwidthMbps,
         'stretchToFill': stretchToFill,
         'networkAutoDetect': networkAutoDetect,
+        'hardwareDecode': hardwareDecode,
       };
 
   @override
@@ -248,7 +254,8 @@ class DisplayConfig {
       other.bandwidthMode == bandwidthMode &&
       other.maxBandwidthMbps == maxBandwidthMbps &&
       other.stretchToFill == stretchToFill &&
-      other.networkAutoDetect == networkAutoDetect;
+      other.networkAutoDetect == networkAutoDetect &&
+      other.hardwareDecode == hardwareDecode;
 
   @override
   int get hashCode => Object.hash(
@@ -263,6 +270,7 @@ class DisplayConfig {
         maxBandwidthMbps,
         stretchToFill,
         networkAutoDetect,
+        hardwareDecode,
       );
 }
 

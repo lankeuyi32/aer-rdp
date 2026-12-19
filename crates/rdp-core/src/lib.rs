@@ -12,7 +12,10 @@ pub mod tls;
 pub mod types;
 
 pub use audio::{AudioJitterBuffer, AudioStreamFormat};
-pub use connector::{network_autodetect_enabled, set_network_autodetect};
+pub use connector::{
+    hardware_h264_decode_enabled, network_autodetect_enabled, set_hardware_h264_decode,
+    set_network_autodetect,
+};
 pub use frame_present::{
     FramePresentSink, active_session_id, get_global_frame_present_sink, latest_published_frame,
     set_global_frame_present_sink,

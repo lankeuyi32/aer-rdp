@@ -265,6 +265,14 @@ impl AndroidMediaCodecDecoder {
         unsafe { AMediaFormat_setInt32(format, c"priority".as_ptr(), 0) };
         // SAFETY: `format` is a live format object and the key is NUL-terminated.
         unsafe { AMediaFormat_setInt32(format, c"operating-rate".as_ptr(), 32_767) };
+        // SAFETY: `format` is a live format object and the key is NUL-terminated.
+        unsafe {
+            AMediaFormat_setInt32(format, c"vendor.qti-ext-dec-low-latency.enable".as_ptr(), 1)
+        };
+        // SAFETY: `format` is a live format object and the key is NUL-terminated.
+        unsafe {
+            AMediaFormat_setInt32(format, c"vendor.qti-ext-dec-picture-order.enable".as_ptr(), 1)
+        };
 
         // SAFETY: `codec`, `format` and `window` are live; rendering to the reader window lets
         // Gralloc produce linear YUV planes.

@@ -305,6 +305,13 @@ abstract final class ProfileValidator {
           );
         }
 
+        if (rawDisplay.containsKey('hardwareDecode') &&
+            rawDisplay['hardwareDecode'] is! bool) {
+          errors.add(
+            '$prefix.displayConfig.hardwareDecode: must be a boolean.',
+          );
+        }
+
         if (errors.length == displayErrorCount) {
           displayConfig = DisplayConfig.fromJson(rawDisplay);
         }

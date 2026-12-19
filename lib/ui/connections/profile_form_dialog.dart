@@ -67,6 +67,7 @@ class _ProfileFormDialogState extends State<ProfileFormDialog> {
   late DisplayMode _displayMode;
   late bool _stretchToFill;
   late bool _networkAutoDetect;
+  late bool _hardwareDecode;
   late OrientationLock _orientationLock;
   late int _selectedFpsChip;
   late BandwidthMode _bandwidthMode;
@@ -116,6 +117,7 @@ class _ProfileFormDialogState extends State<ProfileFormDialog> {
     _displayMode = display.mode;
     _stretchToFill = display.stretchToFill;
     _networkAutoDetect = display.networkAutoDetect;
+    _hardwareDecode = display.hardwareDecode;
     _orientationLock = display.orientationLock;
     _bandwidthMode = display.bandwidthMode;
     _textInputMode = input.textInputMode;
@@ -335,6 +337,7 @@ class _ProfileFormDialogState extends State<ProfileFormDialog> {
         maxBandwidthMbps: maxBandwidthMbps,
         stretchToFill: _stretchToFill,
         networkAutoDetect: _networkAutoDetect,
+        hardwareDecode: _hardwareDecode,
       ),
       audioConfig: AudioConfig(mode: _audioMode),
       inputConfig: InputConfig(
@@ -1042,6 +1045,20 @@ class _ProfileFormDialogState extends State<ProfileFormDialog> {
                       value: _networkAutoDetect,
                       onChanged: (v) =>
                           setState(() => _networkAutoDetect = v),
+                    ),
+                  ),
+                  Material(
+                    type: MaterialType.transparency,
+                    child: SwitchListTile(
+                      key: AerKeys.profileFormHardwareDecode,
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('H.264 硬件解码（MediaCodec）'),
+                      subtitle: const Text(
+                        '默认开启（高帧率低功耗，已启用高通低延迟）；若感觉延迟偏高可关闭改用 OpenH264 软解',
+                      ),
+                      value: _hardwareDecode,
+                      onChanged: (v) =>
+                          setState(() => _hardwareDecode = v),
                     ),
                   ),
                   const SizedBox(height: 10),

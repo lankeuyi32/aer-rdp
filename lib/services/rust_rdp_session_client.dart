@@ -29,9 +29,24 @@ class RustRdpSessionClient implements RdpSessionClient {
     }
   }
 
+  static Future<void> _setHardwareH264Decode(bool enabled) async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    try {
+      await _runtimeOptionsChannel.invokeMethod<void>(
+        'setHardwareH264Decode',
+        <String, Object?>{'enabled': enabled},
+      );
+    } on MissingPluginException {
+      return;
+    } on PlatformException {
+      return;
+    }
+  }
+
   @override
   Future<RdpSessionController> connect(ConnectRequest request) async {
     await _setNetworkAutoDetect(request.profile.displayConfig.networkAutoDetect);
+    await _setHardwareH264Decode(request.profile.displayConfig.hardwareDecode);
     final config = rust_api.FfiConnectConfig(
       host: request.profile.host,
       port: request.profile.port,

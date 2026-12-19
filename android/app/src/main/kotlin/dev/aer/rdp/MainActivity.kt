@@ -171,6 +171,15 @@ class MainActivity : FlutterActivity() {
                         }
                         result.success(null)
                     }
+                    "setHardwareH264Decode" -> {
+                        val enabled = call.argument<Boolean>("enabled") ?: true
+                        try {
+                            nativeSetHardwareH264Decode(enabled)
+                        } catch (error: UnsatisfiedLinkError) {
+                            Log.w("AerRdp", "Hardware H.264 decode toggle unavailable", error)
+                        }
+                        result.success(null)
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -263,6 +272,8 @@ class MainActivity : FlutterActivity() {
     private external fun nativeReadStat(id: Int): Long
 
     private external fun nativeSetNetworkAutoDetect(enabled: Boolean)
+
+    private external fun nativeSetHardwareH264Decode(enabled: Boolean)
 
     private external fun nativeAttachSurface(surface: Surface, width: Int, height: Int): Boolean
     private external fun nativeDetachSurface()

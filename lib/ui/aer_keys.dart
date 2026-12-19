@@ -81,6 +81,8 @@ abstract final class AerKeys {
       ValueKey<String>('profile_form_stretch_to_fill');
   static const ValueKey<String> profileFormNetworkAutoDetect =
       ValueKey<String>('profile_form_network_auto_detect');
+  static const ValueKey<String> profileFormHardwareDecode =
+      ValueKey<String>('profile_form_hardware_decode');
   static const ValueKey<String> profileFormFps =
       ValueKey<String>('profile_form_fps');
   static const ValueKey<String> profileFormBandwidth =
