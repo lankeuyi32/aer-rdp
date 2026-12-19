@@ -66,6 +66,7 @@ class _ProfileFormDialogState extends State<ProfileFormDialog> {
   late InputMode _inputMode;
   late DisplayMode _displayMode;
   late bool _stretchToFill;
+  late bool _networkAutoDetect;
   late OrientationLock _orientationLock;
   late int _selectedFpsChip;
   late BandwidthMode _bandwidthMode;
@@ -114,6 +115,7 @@ class _ProfileFormDialogState extends State<ProfileFormDialog> {
     _inputMode = input.defaultMode;
     _displayMode = display.mode;
     _stretchToFill = display.stretchToFill;
+    _networkAutoDetect = display.networkAutoDetect;
     _orientationLock = display.orientationLock;
     _bandwidthMode = display.bandwidthMode;
     _textInputMode = input.textInputMode;
@@ -332,6 +334,7 @@ class _ProfileFormDialogState extends State<ProfileFormDialog> {
         bandwidthMode: _bandwidthMode,
         maxBandwidthMbps: maxBandwidthMbps,
         stretchToFill: _stretchToFill,
+        networkAutoDetect: _networkAutoDetect,
       ),
       audioConfig: AudioConfig(mode: _audioMode),
       inputConfig: InputConfig(
@@ -1026,6 +1029,21 @@ class _ProfileFormDialogState extends State<ProfileFormDialog> {
                     const SizedBox(height: 8),
                     bandwidthMbpsField,
                   ],
+                  const SizedBox(height: 10),
+                  Material(
+                    type: MaterialType.transparency,
+                    child: SwitchListTile(
+                      key: AerKeys.profileFormNetworkAutoDetect,
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('网络自动测速（AutoDetect）'),
+                      subtitle: const Text(
+                        '默认关闭以固定局域网带宽；开启后由远程主机自动检测网络（若主机禁用测速可能降画质）',
+                      ),
+                      value: _networkAutoDetect,
+                      onChanged: (v) =>
+                          setState(() => _networkAutoDetect = v),
+                    ),
+                  ),
                   const SizedBox(height: 10),
                   _buildAlignedOptionGrid<OrientationLock>(
                     cs: cs,

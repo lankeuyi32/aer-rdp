@@ -145,6 +145,7 @@ class DisplayConfig {
     this.bandwidthMode = BandwidthMode.balanced,
     this.maxBandwidthMbps = 15,
     this.stretchToFill = false,
+    this.networkAutoDetect = false,
   });
 
   factory DisplayConfig.fromJson(Map<String, Object?> json) {
@@ -161,6 +162,7 @@ class DisplayConfig {
       maxBandwidthMbps: (json['maxBandwidthMbps'] as int?) ?? 15,
       stretchToFill:
           json.containsKey('stretchToFill') ? json['stretchToFill'] as bool : true,
+      networkAutoDetect: json['networkAutoDetect'] as bool? ?? false,
     );
   }
 
@@ -176,6 +178,7 @@ class DisplayConfig {
   final BandwidthMode bandwidthMode;
   final int maxBandwidthMbps;
   final bool stretchToFill;
+  final bool networkAutoDetect;
 
   BandwidthMode get effectiveProtocolBandwidth {
     if (bandwidthMode != BandwidthMode.custom) {
@@ -201,6 +204,7 @@ class DisplayConfig {
     BandwidthMode? bandwidthMode,
     int? maxBandwidthMbps,
     bool? stretchToFill,
+    bool? networkAutoDetect,
   }) {
     return DisplayConfig(
       mode: mode ?? this.mode,
@@ -213,6 +217,7 @@ class DisplayConfig {
       bandwidthMode: bandwidthMode ?? this.bandwidthMode,
       maxBandwidthMbps: maxBandwidthMbps ?? this.maxBandwidthMbps,
       stretchToFill: stretchToFill ?? this.stretchToFill,
+      networkAutoDetect: networkAutoDetect ?? this.networkAutoDetect,
     );
   }
 
@@ -227,6 +232,7 @@ class DisplayConfig {
         'bandwidthMode': bandwidthMode.jsonValue,
         'maxBandwidthMbps': maxBandwidthMbps,
         'stretchToFill': stretchToFill,
+        'networkAutoDetect': networkAutoDetect,
       };
 
   @override
@@ -241,7 +247,8 @@ class DisplayConfig {
       other.targetFps == targetFps &&
       other.bandwidthMode == bandwidthMode &&
       other.maxBandwidthMbps == maxBandwidthMbps &&
-      other.stretchToFill == stretchToFill;
+      other.stretchToFill == stretchToFill &&
+      other.networkAutoDetect == networkAutoDetect;
 
   @override
   int get hashCode => Object.hash(
@@ -255,6 +262,7 @@ class DisplayConfig {
         bandwidthMode,
         maxBandwidthMbps,
         stretchToFill,
+        networkAutoDetect,
       );
 }
 

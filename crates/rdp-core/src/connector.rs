@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -362,6 +363,29 @@ impl AttemptSecurity {
     }
 }
 
+static NETWORK_AUTODETECT_ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_network_autodetect(enabled: bool) {
+    NETWORK_AUTODETECT_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn network_autodetect_enabled() -> bool {
+    NETWORK_AUTODETECT_ENABLED.load(Ordering::Relaxed)
+}
+
+fn resolve_connection_type(mode: BandwidthMode, autodetect: bool) -> ConnectionType {
+    match mode {
+        BandwidthMode::HighQuality | BandwidthMode::Balanced => {
+            if autodetect {
+                ConnectionType::Autodetect
+            } else {
+                ConnectionType::Lan
+            }
+        }
+        BandwidthMode::LowBandwidth => ConnectionType::BroadbandLow,
+    }
+}
+
 fn build_connector_config(
     config: &ConnectConfig,
     creds: &Option<AuthCredentials>,
@@ -379,34 +403,32 @@ fn build_connector_config(
         None => (String::new(), String::new(), None),
     };
 
-    let (color_depth, lossy_compression, connection_type, performance_flags) =
-        match config.bandwidth_mode {
-            BandwidthMode::HighQuality => (
-                32,
-                true,
-                ConnectionType::Autodetect,
-                PerformanceFlags::ENABLE_FONT_SMOOTHING
-                    | PerformanceFlags::ENABLE_DESKTOP_COMPOSITION
-                    | PerformanceFlags::DISABLE_MENUANIMATIONS,
-            ),
-            BandwidthMode::Balanced => (
-                32,
-                true,
-                ConnectionType::Autodetect,
-                PerformanceFlags::ENABLE_FONT_SMOOTHING | PerformanceFlags::DISABLE_MENUANIMATIONS,
-            ),
-            BandwidthMode::LowBandwidth => (
-                16,
-                true,
-                ConnectionType::BroadbandLow,
-                PerformanceFlags::DISABLE_WALLPAPER
-                    | PerformanceFlags::DISABLE_FULLWINDOWDRAG
-                    | PerformanceFlags::DISABLE_MENUANIMATIONS
-                    | PerformanceFlags::DISABLE_THEMING
-                    | PerformanceFlags::DISABLE_CURSOR_SHADOW
-                    | PerformanceFlags::DISABLE_CURSORSETTINGS,
-            ),
-        };
+    let connection_type =
+        resolve_connection_type(config.bandwidth_mode, network_autodetect_enabled());
+    let (color_depth, lossy_compression, performance_flags) = match config.bandwidth_mode {
+        BandwidthMode::HighQuality => (
+            32,
+            true,
+            PerformanceFlags::ENABLE_FONT_SMOOTHING
+                | PerformanceFlags::ENABLE_DESKTOP_COMPOSITION
+                | PerformanceFlags::DISABLE_MENUANIMATIONS,
+        ),
+        BandwidthMode::Balanced => (
+            32,
+            true,
+            PerformanceFlags::ENABLE_FONT_SMOOTHING | PerformanceFlags::DISABLE_MENUANIMATIONS,
+        ),
+        BandwidthMode::LowBandwidth => (
+            16,
+            true,
+            PerformanceFlags::DISABLE_WALLPAPER
+                | PerformanceFlags::DISABLE_FULLWINDOWDRAG
+                | PerformanceFlags::DISABLE_MENUANIMATIONS
+                | PerformanceFlags::DISABLE_THEMING
+                | PerformanceFlags::DISABLE_CURSOR_SHADOW
+                | PerformanceFlags::DISABLE_CURSORSETTINGS,
+        ),
+    };
 
     let codecs = client_codecs_capabilities(&[]).unwrap_or_else(|_| BitmapCodecs(Vec::new()));
 
@@ -760,7 +782,7 @@ mod tests {
         let cfg_bal = build_connector_config(&base, &None, AttemptSecurity::Both);
         assert_eq!(cfg_bal.client_build, 2600);
         assert!(cfg_bal.support_dyn_vc_gfx_protocol, "MS-RDPEGFX DVC flag must be enabled");
-        assert_eq!(cfg_bal.connection_type, ConnectionType::Autodetect);
+        assert_eq!(cfg_bal.connection_type, ConnectionType::Lan);
         assert_eq!(cfg_bal.compression_type, Some(CompressionType::K64));
         let bmp_bal = cfg_bal.bitmap.expect("bitmap config");
         assert_eq!(bmp_bal.color_depth, 32);
@@ -778,7 +800,7 @@ mod tests {
         let bmp_hq = cfg_hq.bitmap.expect("bitmap config");
         assert_eq!(bmp_hq.color_depth, 32);
         assert!(bmp_hq.lossy_compression);
-        assert_eq!(cfg_hq.connection_type, ConnectionType::Autodetect);
+        assert_eq!(cfg_hq.connection_type, ConnectionType::Lan);
         assert_eq!(cfg_hq.compression_type, None);
         assert!(
             cfg_hq
@@ -824,6 +846,35 @@ mod tests {
             cfg_low
                 .performance_flags
                 .contains(PerformanceFlags::DISABLE_WALLPAPER)
+        );
+    }
+
+    #[test]
+    fn resolve_connection_type_forces_lan_unless_autodetect_enabled() {
+        assert_eq!(
+            resolve_connection_type(BandwidthMode::Balanced, false),
+            ConnectionType::Lan
+        );
+        assert_eq!(
+            resolve_connection_type(BandwidthMode::HighQuality, false),
+            ConnectionType::Lan
+        );
+        assert_eq!(
+            resolve_connection_type(BandwidthMode::LowBandwidth, false),
+            ConnectionType::BroadbandLow
+        );
+
+        assert_eq!(
+            resolve_connection_type(BandwidthMode::Balanced, true),
+            ConnectionType::Autodetect
+        );
+        assert_eq!(
+            resolve_connection_type(BandwidthMode::HighQuality, true),
+            ConnectionType::Autodetect
+        );
+        assert_eq!(
+            resolve_connection_type(BandwidthMode::LowBandwidth, true),
+            ConnectionType::BroadbandLow
         );
     }
 

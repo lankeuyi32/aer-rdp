@@ -29,6 +29,7 @@ class MainActivity : FlutterActivity() {
     private var immersiveModeEnabled = false
     private var sessionKeepAliveChannel: MethodChannel? = null
     private var videoTextureChannel: MethodChannel? = null
+    private var runtimeOptionsChannel: MethodChannel? = null
     private var imeChannel: MethodChannel? = null
     private var lastImeVisible: Boolean? = null
     private var videoProducer: TextureRegistry.SurfaceProducer? = null
@@ -158,6 +159,22 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+        runtimeOptionsChannel = MethodChannel(messenger, "dev.aer.rdp/runtime_options").apply {
+            setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "setNetworkAutoDetect" -> {
+                        val enabled = call.argument<Boolean>("enabled") ?: false
+                        try {
+                            nativeSetNetworkAutoDetect(enabled)
+                        } catch (error: UnsatisfiedLinkError) {
+                            Log.w("AerRdp", "Network auto-detect toggle unavailable", error)
+                        }
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        }
 
         // Floating and split IMEs report no bottom inset, so track visibility directly.
         ViewCompat.setOnApplyWindowInsetsListener(window.decorView) { view, insets ->
@@ -219,6 +236,8 @@ class MainActivity : FlutterActivity() {
         videoTextureChannel?.setMethodCallHandler(null)
         videoTextureChannel = null
         disposeVideoTexture()
+        runtimeOptionsChannel?.setMethodCallHandler(null)
+        runtimeOptionsChannel = null
         sessionKeepAliveChannel?.setMethodCallHandler(null)
         sessionKeepAliveChannel = null
         if (RdpSessionService.onDisconnectRequested === disconnectListener) {
@@ -242,6 +261,8 @@ class MainActivity : FlutterActivity() {
     }
 
     private external fun nativeReadStat(id: Int): Long
+
+    private external fun nativeSetNetworkAutoDetect(enabled: Boolean)
 
     private external fun nativeAttachSurface(surface: Surface, width: Int, height: Int): Boolean
     private external fun nativeDetachSurface()

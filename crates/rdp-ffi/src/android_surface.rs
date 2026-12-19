@@ -532,6 +532,16 @@ pub unsafe extern "C" fn Java_dev_aer_rdp_MainActivity_nativeDetachSurface(
     }
 }
 
+/// Toggles remote network auto-detection for subsequent RDP connections.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_aer_rdp_MainActivity_nativeSetNetworkAutoDetect(
+    _env: *mut c_void,
+    _obj: *mut c_void,
+    enabled: u8,
+) {
+    rdp_core::set_network_autodetect(enabled != 0);
+}
+
 /// Reads one performance counter for the in-app overlay; see `rdp_core::stats::stat`.
 #[unsafe(no_mangle)]
 pub extern "C" fn Java_dev_aer_rdp_MainActivity_nativeReadStat(

@@ -298,6 +298,13 @@ abstract final class ProfileValidator {
           errors.add('$prefix.displayConfig.stretchToFill: must be a boolean.');
         }
 
+        if (rawDisplay.containsKey('networkAutoDetect') &&
+            rawDisplay['networkAutoDetect'] is! bool) {
+          errors.add(
+            '$prefix.displayConfig.networkAutoDetect: must be a boolean.',
+          );
+        }
+
         if (errors.length == displayErrorCount) {
           displayConfig = DisplayConfig.fromJson(rawDisplay);
         }
