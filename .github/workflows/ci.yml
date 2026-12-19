@@ -26,6 +26,9 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y nasm
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked --workspace
+      # Vendored crates sit outside the workspace, so run their own suites, which cover
+      # the local Progressive and ZGFX changes with real captured streams.
+      - run: cargo test --manifest-path vendor/ironrdp-graphics/Cargo.toml
 
   flutter:
     name: Flutter analysis and tests

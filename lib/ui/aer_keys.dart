@@ -79,6 +79,10 @@ abstract final class AerKeys {
       ValueKey<String>('profile_form_input_mode');
   static const ValueKey<String> profileFormStretchToFill =
       ValueKey<String>('profile_form_stretch_to_fill');
+  static const ValueKey<String> profileFormNetworkAutoDetect =
+      ValueKey<String>('profile_form_network_auto_detect');
+  static const ValueKey<String> profileFormHardwareDecode =
+      ValueKey<String>('profile_form_hardware_decode');
   static const ValueKey<String> profileFormFps =
       ValueKey<String>('profile_form_fps');
   static const ValueKey<String> profileFormBandwidth =
@@ -123,6 +127,8 @@ abstract final class AerKeys {
       ValueKey<String>('special_key_bar_keyboard_toggle');
   static const ValueKey<String> specialKeyBarExpandToggle =
       ValueKey<String>('special_key_bar_expand_toggle');
+  static const ValueKey<String> specialKeyBarStatsToggle =
+      ValueKey<String>('special_key_bar_stats_toggle');
   static const ValueKey<String> specialKeyBarExpandedPanel =
       ValueKey<String>('special_key_bar_expanded_panel');
 }

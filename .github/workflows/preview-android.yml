@@ -50,35 +50,48 @@ jobs:
         env:
           AER_RDP_PREVIEW: 'true'
           ANDROID_KEY_ALIAS: preview
+          PREVIEW_KEYSTORE_BASE64: ${{ secrets.PREVIEW_KEYSTORE_BASE64 }}
+          PREVIEW_KEYSTORE_PASSWORD: ${{ secrets.PREVIEW_KEYSTORE_PASSWORD }}
         run: |
           set -euo pipefail
+          umask 077
           signing_dir="$(mktemp -d)"
           export ANDROID_KEYSTORE_PATH="$signing_dir/preview.p12"
-          trap 'rm -f -- "$ANDROID_KEYSTORE_PATH"' EXIT
-          ANDROID_KEYSTORE_PASSWORD="$(openssl rand -hex 32)"
-          echo "::add-mask::$ANDROID_KEYSTORE_PASSWORD"
+          trap 'rm -rf -- "$signing_dir"' EXIT
+          if [[ -n "$PREVIEW_KEYSTORE_BASE64" && -n "$PREVIEW_KEYSTORE_PASSWORD" ]]; then
+            # A stable key lets each preview install over the previous one and keep its data.
+            printf '%s' "$PREVIEW_KEYSTORE_BASE64" | tr -d '\r\n' | base64 --decode > "$ANDROID_KEYSTORE_PATH"
+            ANDROID_KEYSTORE_PASSWORD="$PREVIEW_KEYSTORE_PASSWORD"
+          else
+            echo "::warning::No preview signing secrets; using a throwaway key, so this APK cannot update an earlier preview."
+            ANDROID_KEYSTORE_PASSWORD="$(openssl rand -hex 32)"
+            echo "::add-mask::$ANDROID_KEYSTORE_PASSWORD"
+            keytool -genkeypair -storetype PKCS12 -keystore "$ANDROID_KEYSTORE_PATH" \
+              -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 365 -dname "CN=Aer RDP Preview"
+          fi
+          unset PREVIEW_KEYSTORE_BASE64 PREVIEW_KEYSTORE_PASSWORD
           export ANDROID_KEYSTORE_PASSWORD
           export ANDROID_KEY_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
-          keytool -genkeypair -storetype PKCS12 -keystore "$ANDROID_KEYSTORE_PATH" \
-            -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" \
-            -keyalg RSA -keysize 2048 -validity 365 -dname "CN=Aer RDP Preview"
-          flutter build apk --release --target-platform android-arm64,android-x64
-          git diff --exit-code -- pubspec.lock
           version="$(awk '/^version:/ {print $2}' pubspec.yaml)"
-          apk="aer-rdp-${version}-preview.apk"
+          build_name="${version%+*}-preview.${GITHUB_RUN_NUMBER}"
+          flutter build apk --release --target-platform android-arm64,android-x64 \
+            --build-name "$build_name"
+          git diff --exit-code -- pubspec.lock
+          apk="aer-rdp-${build_name}.apk"
           cp build/app/outputs/flutter-apk/app-release.apk "$apk"
           tools="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)"
           "$tools" verify "$apk"
           badging="$("$(dirname "$tools")/aapt" dump badging "$apk")"
           grep -Fq "package: name='dev.aer.rdp.preview'" <<< "$badging"
-          grep -Fq "versionName='${version%+*}'" <<< "$badging"
+          grep -Fq "versionName='${build_name}'" <<< "$badging"
           grep -Fq "versionCode='${version##*+}'" <<< "$badging"
           sha256sum "$apk" > "$apk.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: aer-rdp-android-preview
           path: |
-            aer-rdp-*-preview.apk
-            aer-rdp-*-preview.apk.sha256
+            aer-rdp-*-preview.*.apk
+            aer-rdp-*-preview.*.apk.sha256
           if-no-files-found: error
           retention-days: 7

@@ -1,4 +1,8 @@
 import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 
 import '../models/connection_profile.dart';
 import '../models/session_models.dart';
@@ -8,8 +12,41 @@ import 'rdp_session_client.dart';
 class RustRdpSessionClient implements RdpSessionClient {
   const RustRdpSessionClient();
 
+  static const _runtimeOptionsChannel =
+      OptionalMethodChannel('dev.aer.rdp/runtime_options');
+
+  static Future<void> _setNetworkAutoDetect(bool enabled) async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    try {
+      await _runtimeOptionsChannel.invokeMethod<void>(
+        'setNetworkAutoDetect',
+        <String, Object?>{'enabled': enabled},
+      );
+    } on MissingPluginException {
+      return;
+    } on PlatformException {
+      return;
+    }
+  }
+
+  static Future<void> _setHardwareH264Decode(bool enabled) async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    try {
+      await _runtimeOptionsChannel.invokeMethod<void>(
+        'setHardwareH264Decode',
+        <String, Object?>{'enabled': enabled},
+      );
+    } on MissingPluginException {
+      return;
+    } on PlatformException {
+      return;
+    }
+  }
+
   @override
   Future<RdpSessionController> connect(ConnectRequest request) async {
+    await _setNetworkAutoDetect(request.profile.displayConfig.networkAutoDetect);
+    await _setHardwareH264Decode(request.profile.displayConfig.hardwareDecode);
     final config = rust_api.FfiConnectConfig(
       host: request.profile.host,
       port: request.profile.port,

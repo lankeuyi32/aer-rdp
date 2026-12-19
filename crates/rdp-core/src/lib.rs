@@ -7,12 +7,17 @@ pub mod framebuffer;
 pub mod input;
 pub mod rdpsnd;
 pub mod session;
+pub mod stats;
 pub mod tls;
 pub mod types;
 
 pub use audio::{AudioJitterBuffer, AudioStreamFormat};
+pub use connector::{
+    hardware_h264_decode_enabled, network_autodetect_enabled, set_hardware_h264_decode,
+    set_network_autodetect,
+};
 pub use frame_present::{
-    FramePresentSink, get_global_frame_present_sink, latest_published_frame,
+    FramePresentSink, active_session_id, get_global_frame_present_sink, latest_published_frame,
     set_global_frame_present_sink,
 };
 pub use framebuffer::{DirtyRect, Framebuffer};

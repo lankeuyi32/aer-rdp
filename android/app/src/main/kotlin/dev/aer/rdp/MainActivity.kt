@@ -7,6 +7,7 @@ import android.util.Log
 import android.view.Display
 import android.view.Surface
 import android.view.WindowManager
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -17,6 +18,9 @@ import io.flutter.plugin.common.StandardMethodCodec
 import io.flutter.view.TextureRegistry
 import kotlin.math.abs
 
+// Must match `rdp_core::stats::stat::COUNT`.
+private const val STAT_COUNT = 21
+
 class MainActivity : FlutterActivity() {
     private val audioChannelName = "dev.aer.rdp/audio"
     private val displayChannelName = "dev.aer.rdp/display"
@@ -25,6 +29,9 @@ class MainActivity : FlutterActivity() {
     private var immersiveModeEnabled = false
     private var sessionKeepAliveChannel: MethodChannel? = null
     private var videoTextureChannel: MethodChannel? = null
+    private var runtimeOptionsChannel: MethodChannel? = null
+    private var imeChannel: MethodChannel? = null
+    private var lastImeVisible: Boolean? = null
     private var videoProducer: TextureRegistry.SurfaceProducer? = null
     private val videoLibraryLoaded by lazy { loadVideoLibrary() }
     private val disconnectListener: () -> Unit = {
@@ -138,6 +145,56 @@ class MainActivity : FlutterActivity() {
         }
         RdpSessionService.onDisconnectRequested = disconnectListener
 
+        imeChannel = MethodChannel(messenger, "dev.aer.rdp/ime").apply {
+            setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "isImeVisible" -> result.success(currentImeVisible())
+                    else -> result.notImplemented()
+                }
+            }
+        }
+        MethodChannel(messenger, "dev.aer.rdp/stats").setMethodCallHandler { call, result ->
+            when (call.method) {
+                "read" -> result.success(readStats())
+                else -> result.notImplemented()
+            }
+        }
+        runtimeOptionsChannel = MethodChannel(messenger, "dev.aer.rdp/runtime_options").apply {
+            setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "setNetworkAutoDetect" -> {
+                        val enabled = call.argument<Boolean>("enabled") ?: false
+                        try {
+                            nativeSetNetworkAutoDetect(enabled)
+                        } catch (error: UnsatisfiedLinkError) {
+                            Log.w("AerRdp", "Network auto-detect toggle unavailable", error)
+                        }
+                        result.success(null)
+                    }
+                    "setHardwareH264Decode" -> {
+                        val enabled = call.argument<Boolean>("enabled") ?: true
+                        try {
+                            nativeSetHardwareH264Decode(enabled)
+                        } catch (error: UnsatisfiedLinkError) {
+                            Log.w("AerRdp", "Hardware H.264 decode toggle unavailable", error)
+                        }
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        }
+
+        // Floating and split IMEs report no bottom inset, so track visibility directly.
+        ViewCompat.setOnApplyWindowInsetsListener(window.decorView) { view, insets ->
+            val visible = insets.isVisible(WindowInsetsCompat.Type.ime())
+            if (visible != lastImeVisible) {
+                lastImeVisible = visible
+                imeChannel?.invokeMethod("imeVisibilityChanged", visible)
+            }
+            ViewCompat.onApplyWindowInsets(view, insets)
+        }
+
         videoTextureChannel = MethodChannel(messenger, "dev.aer.rdp/video_texture").apply {
             setMethodCallHandler { call, result ->
                 when (call.method) {
@@ -181,9 +238,15 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        ViewCompat.setOnApplyWindowInsetsListener(window.decorView, null)
+        imeChannel?.setMethodCallHandler(null)
+        imeChannel = null
+        lastImeVisible = null
         videoTextureChannel?.setMethodCallHandler(null)
         videoTextureChannel = null
         disposeVideoTexture()
+        runtimeOptionsChannel?.setMethodCallHandler(null)
+        runtimeOptionsChannel = null
         sessionKeepAliveChannel?.setMethodCallHandler(null)
         sessionKeepAliveChannel = null
         if (RdpSessionService.onDisconnectRequested === disconnectListener) {
@@ -191,6 +254,26 @@ class MainActivity : FlutterActivity() {
         }
         super.cleanUpFlutterEngine(flutterEngine)
     }
+
+    private fun currentImeVisible(): Boolean =
+        ViewCompat.getRootWindowInsets(window.decorView)
+            ?.isVisible(WindowInsetsCompat.Type.ime()) ?: false
+
+    private fun readStats(): List<Long>? {
+        if (!videoLibraryLoaded) return null
+        return try {
+            List(STAT_COUNT) { nativeReadStat(it) }
+        } catch (error: UnsatisfiedLinkError) {
+            Log.w("AerRdp", "RDP stats unavailable", error)
+            null
+        }
+    }
+
+    private external fun nativeReadStat(id: Int): Long
+
+    private external fun nativeSetNetworkAutoDetect(enabled: Boolean)
+
+    private external fun nativeSetHardwareH264Decode(enabled: Boolean)
 
     private external fun nativeAttachSurface(surface: Surface, width: Int, height: Int): Boolean
     private external fun nativeDetachSurface()

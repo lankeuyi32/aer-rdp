@@ -5,11 +5,17 @@ members = [
     "crates/rdp-ffi",
     "crates/rdp-test-server",
 ]
+exclude = ["vendor"]
 
 [workspace.package]
 edition = "2024"
 version = "0.1.0"
 license = "MIT"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -21,6 +27,7 @@ ring = "0.17"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"
+socket2 = "0.6"
 spki = "0.7"
 thiserror = "2.0"
 tokio = { version = "1.54", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
@@ -44,3 +51,10 @@ ironrdp-echo = "0.6"
 ironrdp-acceptor = "0.12"
 ironrdp-tokio = "0.12"
 ironrdp-tls = { version = "0.3", default-features = false, features = ["rustls-ring"] }
+
+# Upstream 0.11.0 with Progressive tiles reconstructed across CPU cores.
+# Upstream 0.5.0 with AVC420 using the decoder's direct SIMD RGBA path, plus an Android
+# MediaCodec hardware H.264 decoder (with OpenH264 fallback).
+[patch.crates-io]
+ironrdp-graphics = { path = "vendor/ironrdp-graphics" }
+ironrdp-egfx = { path = "vendor/ironrdp-egfx" }

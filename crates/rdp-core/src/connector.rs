@@ -1,5 +1,6 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ironrdp_connector::connection_activation::ConnectionActivationState;
 use ironrdp_connector::{
@@ -10,10 +11,13 @@ use ironrdp_connector::{
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_echo::client::EchoClient;
-use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
-use ironrdp_egfx::decode::{H264Decoder, OpenH264Decoder};
+use ironrdp_egfx::client::{BitmapUpdate, GraphicsPipelineClient, GraphicsPipelineHandler};
+use ironrdp_egfx::decode::{DecodedFrame, DecoderResult, H264Decoder, OpenH264Decoder, Yuv420Frame};
+#[cfg(target_os = "android")]
+use ironrdp_egfx::decode::{AndroidMediaCodecDecoder, is_fatal_decode_error};
 use ironrdp_egfx::pdu::{
-    CapabilitiesV8Flags, CapabilitiesV81Flags, CapabilitySet as EgfxCapabilitySet,
+    CapabilitiesV8Flags, CapabilitiesV81Flags, CapabilitiesV10Flags, CapabilitiesV103Flags,
+    CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet as EgfxCapabilitySet, Codec1Type,
 };
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
 use ironrdp_pdu::nego::{FailureCode, SecurityProtocol};
@@ -49,36 +53,272 @@ impl NetworkClient for NoopNetworkClient {
     }
 }
 
-struct AerEgfxHandler {
-    bandwidth_mode: BandwidthMode,
-}
+struct AerEgfxHandler;
 
 impl GraphicsPipelineHandler for AerEgfxHandler {
     fn capabilities(&self) -> Vec<EgfxCapabilitySet> {
-        match self.bandwidth_mode {
-            // HighQuality advertises full V10.7..V8 (AVC444 4:4:4 chroma + AVC420 + Progressive).
-            BandwidthMode::HighQuality => {
-                struct DefaultCaps;
-                impl GraphicsPipelineHandler for DefaultCaps {}
-                DefaultCaps.capabilities()
+        // Every bandwidth mode advertises V10.7..V10.3 with AVC_THIN_CLIENT so the server
+        // selects full-screen H.264, then falls back through V10.2..V8.1 (AVC420) and V8.
+        vec![
+            EgfxCapabilitySet::V10_7 {
+                flags: CapabilitiesV107Flags::SMALL_CACHE | CapabilitiesV107Flags::AVC_THIN_CLIENT,
+            },
+            EgfxCapabilitySet::V10_6 {
+                flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_THIN_CLIENT,
+            },
+            EgfxCapabilitySet::V10_5 {
+                flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_THIN_CLIENT,
+            },
+            EgfxCapabilitySet::V10_4 {
+                flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_THIN_CLIENT,
+            },
+            EgfxCapabilitySet::V10_3 {
+                flags: CapabilitiesV103Flags::AVC_THIN_CLIENT,
+            },
+            EgfxCapabilitySet::V10_2 {
+                flags: CapabilitiesV10Flags::SMALL_CACHE,
+            },
+            EgfxCapabilitySet::V10_1,
+            EgfxCapabilitySet::V10 {
+                flags: CapabilitiesV10Flags::SMALL_CACHE,
+            },
+            EgfxCapabilitySet::V8_1 {
+                flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE,
+            },
+            EgfxCapabilitySet::V8 {
+                flags: CapabilitiesV8Flags::SMALL_CACHE,
+            },
+        ]
+    }
+
+    fn on_capabilities_confirmed(&mut self, caps: &EgfxCapabilitySet) {
+        let version = match caps {
+            EgfxCapabilitySet::V8 { .. } => 80,
+            EgfxCapabilitySet::V8_1 { .. } => 81,
+            EgfxCapabilitySet::V10 { .. } => 100,
+            EgfxCapabilitySet::V10_1 => 101,
+            EgfxCapabilitySet::V10_2 { .. } => 102,
+            EgfxCapabilitySet::V10_3 { .. } => 103,
+            EgfxCapabilitySet::V10_4 { .. } => 104,
+            EgfxCapabilitySet::V10_5 { .. } => 105,
+            EgfxCapabilitySet::V10_6 { .. } | EgfxCapabilitySet::V10_6Err { .. } => 106,
+            EgfxCapabilitySet::V10_7 { .. } => 107,
+        };
+        info!(version, "EGFX capabilities confirmed");
+        crate::stats::record_egfx_version(version);
+    }
+
+    fn on_bitmap_updated(&mut self, update: &BitmapUpdate) {
+        use crate::stats::stat;
+        crate::stats::record_egfx_update(match update.codec_id {
+            Codec1Type::Avc420 => stat::UPDATES_AVC420,
+            Codec1Type::Avc444 | Codec1Type::Avc444v2 => stat::UPDATES_AVC444,
+            Codec1Type::ClearCodec => stat::UPDATES_CLEARCODEC,
+            Codec1Type::Planar => stat::UPDATES_PLANAR,
+            Codec1Type::RemoteFx => stat::UPDATES_REMOTEFX,
+            Codec1Type::Uncompressed => stat::UPDATES_PROGRESSIVE,
+            Codec1Type::Alpha => return,
+        });
+    }
+
+    fn on_frame_complete(&mut self, _frame_id: u32) {
+        crate::stats::record_egfx_frame();
+    }
+}
+
+/// Wraps the H.264 backend to time decodes and fall back from hardware to OpenH264.
+///
+/// Reports YUV 4:2:0 support so `ironrdp-egfx` keeps the V10.x capability sets and can decode
+/// AVC444; AVC420 is decoded directly through OpenH264's SIMD BT.709 full-range path on other
+/// platforms, or Android MediaCodec with the same full-range BT.709 conversion on Android.
+struct AerH264Decoder {
+    backend: H264Backend,
+}
+
+enum H264Backend {
+    OpenH264(OpenH264Decoder),
+    #[cfg(target_os = "android")]
+    MediaCodec {
+        decoder: AndroidMediaCodecDecoder,
+        consecutive_failures: u32,
+    },
+}
+
+#[cfg(target_os = "android")]
+const MAX_CONSECUTIVE_MEDIACODEC_FAILURES: u32 = 8;
+
+impl AerH264Decoder {
+    #[cfg(target_os = "android")]
+    fn switch_to_open_h264<T>(
+        &mut self,
+        data: &[u8],
+        original: DecoderResult<T>,
+        decode_with: impl FnOnce(&mut OpenH264Decoder, &[u8]) -> DecoderResult<T>,
+    ) -> DecoderResult<T> {
+        let error = match original {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        match OpenH264Decoder::new() {
+            Ok(mut open_h264) => {
+                let retried = decode_with(&mut open_h264, data);
+                self.backend = H264Backend::OpenH264(open_h264);
+                if retried.is_ok() {
+                    warn!(error = %error, "switched from Android MediaCodec to OpenH264 decoder");
+                } else {
+                    warn!(error = %error, "switched from Android MediaCodec to OpenH264 decoder; retry failed");
+                }
+                retried
             }
-            // Balanced & LowBandwidth advertise single-stream H.264 AVC420 (V8.1) + V8 fallback,
-            // halving mobile H.264 decode work & bitrate at high-DPI phone resolutions.
-            BandwidthMode::Balanced | BandwidthMode::LowBandwidth => vec![
-                EgfxCapabilitySet::V8_1 {
-                    flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE,
-                },
-                EgfxCapabilitySet::V8 {
-                    flags: CapabilitiesV8Flags::SMALL_CACHE,
-                },
-            ],
+            Err(open_error) => {
+                warn!(error = %open_error, "failed to initialize OpenH264 fallback decoder");
+                Err(error)
+            }
         }
     }
 }
 
-fn create_openh264_decoder() -> Option<Box<dyn H264Decoder>> {
+impl H264Decoder for AerH264Decoder {
+    fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+        let started = Instant::now();
+        #[cfg(target_os = "android")]
+        let mut fallback = false;
+        let result = match &mut self.backend {
+            H264Backend::OpenH264(inner) => inner.decode(data),
+            #[cfg(target_os = "android")]
+            H264Backend::MediaCodec {
+                decoder,
+                consecutive_failures,
+            } => match decoder.decode(data) {
+                Ok(frame) => {
+                    *consecutive_failures = 0;
+                    Ok(frame)
+                }
+                Err(error) => {
+                    let failures = consecutive_failures.saturating_add(1);
+                    *consecutive_failures = failures;
+                    if is_fatal_decode_error(&error)
+                        || failures >= MAX_CONSECUTIVE_MEDIACODEC_FAILURES
+                    {
+                        warn!(
+                            error = %error,
+                            failures,
+                            "Android MediaCodec H.264 decode failed; falling back to OpenH264"
+                        );
+                        fallback = true;
+                    }
+                    Err(error)
+                }
+            },
+        };
+        #[cfg(target_os = "android")]
+        let result = if fallback {
+            self.switch_to_open_h264(data, result, |decoder, data| decoder.decode(data))
+        } else {
+            result
+        };
+        crate::stats::record_h264_decode(started.elapsed());
+        result
+    }
+
+    fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
+        let started = Instant::now();
+        #[cfg(target_os = "android")]
+        let mut fallback = false;
+        let result = match &mut self.backend {
+            H264Backend::OpenH264(inner) => inner.decode_yuv420(data),
+            #[cfg(target_os = "android")]
+            H264Backend::MediaCodec {
+                decoder,
+                consecutive_failures,
+            } => match decoder.decode_yuv420(data) {
+                Ok(frame) => {
+                    *consecutive_failures = 0;
+                    Ok(frame)
+                }
+                Err(error) => {
+                    let failures = consecutive_failures.saturating_add(1);
+                    *consecutive_failures = failures;
+                    if is_fatal_decode_error(&error)
+                        || failures >= MAX_CONSECUTIVE_MEDIACODEC_FAILURES
+                    {
+                        warn!(
+                            error = %error,
+                            failures,
+                            "Android MediaCodec H.264 decode failed; falling back to OpenH264"
+                        );
+                        fallback = true;
+                    }
+                    Err(error)
+                }
+            },
+        };
+        #[cfg(target_os = "android")]
+        let result = if fallback {
+            self.switch_to_open_h264(data, result, |decoder, data| decoder.decode_yuv420(data))
+        } else {
+            result
+        };
+        crate::stats::record_h264_decode(started.elapsed());
+        result
+    }
+
+    fn supports_yuv420(&self) -> bool {
+        true
+    }
+
+    fn wait_until_ready(&mut self) -> bool {
+        match &mut self.backend {
+            H264Backend::OpenH264(inner) => inner.wait_until_ready(),
+            #[cfg(target_os = "android")]
+            H264Backend::MediaCodec { .. } => true,
+        }
+    }
+
+    fn reset(&mut self) {
+        match &mut self.backend {
+            H264Backend::OpenH264(inner) => inner.reset(),
+            #[cfg(target_os = "android")]
+            H264Backend::MediaCodec {
+                decoder,
+                consecutive_failures,
+            } => {
+                *consecutive_failures = 0;
+                decoder.reset();
+            }
+        }
+    }
+}
+
+fn create_h264_decoder() -> Option<Box<dyn H264Decoder>> {
+    #[cfg(target_os = "android")]
+    {
+        if hardware_h264_decode_enabled() {
+            match AndroidMediaCodecDecoder::new() {
+                Ok(decoder) => {
+                    info!("initialized Android MediaCodec hardware H.264 decoder");
+                    return Some(Box::new(AerH264Decoder {
+                        backend: H264Backend::MediaCodec {
+                            decoder,
+                            consecutive_failures: 0,
+                        },
+                    }));
+                }
+                Err(error) => {
+                    warn!(
+                        error = %error,
+                        "failed to initialize Android MediaCodec H.264 decoder; falling back to OpenH264"
+                    );
+                }
+            }
+        } else {
+            info!("using OpenH264 software H.264 decoder (hardware decode disabled)");
+        }
+    }
     match OpenH264Decoder::new() {
-        Ok(dec) => Some(Box::new(dec)),
+        Ok(inner) => Some(Box::new(AerH264Decoder {
+            backend: H264Backend::OpenH264(inner),
+        })),
         Err(err) => {
             warn!(error = %err, "failed to initialize bundled OpenH264 decoder");
             None
@@ -86,11 +326,8 @@ fn create_openh264_decoder() -> Option<Box<dyn H264Decoder>> {
     }
 }
 
-pub fn build_egfx_client(bandwidth_mode: BandwidthMode) -> GraphicsPipelineClient {
-    GraphicsPipelineClient::new(
-        Box::new(AerEgfxHandler { bandwidth_mode }),
-        create_openh264_decoder(),
-    )
+pub fn build_egfx_client(_bandwidth_mode: BandwidthMode) -> GraphicsPipelineClient {
+    GraphicsPipelineClient::new(Box::new(AerEgfxHandler), create_h264_decoder())
 }
 
 fn build_session_drdynvc(bandwidth_mode: BandwidthMode) -> DrdynvcClient {
@@ -132,6 +369,39 @@ impl AttemptSecurity {
     }
 }
 
+static NETWORK_AUTODETECT_ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_network_autodetect(enabled: bool) {
+    NETWORK_AUTODETECT_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn network_autodetect_enabled() -> bool {
+    NETWORK_AUTODETECT_ENABLED.load(Ordering::Relaxed)
+}
+
+static HARDWARE_H264_DECODE_ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub fn set_hardware_h264_decode(enabled: bool) {
+    HARDWARE_H264_DECODE_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn hardware_h264_decode_enabled() -> bool {
+    HARDWARE_H264_DECODE_ENABLED.load(Ordering::Relaxed)
+}
+
+fn resolve_connection_type(mode: BandwidthMode, autodetect: bool) -> ConnectionType {
+    match mode {
+        BandwidthMode::HighQuality | BandwidthMode::Balanced => {
+            if autodetect {
+                ConnectionType::Autodetect
+            } else {
+                ConnectionType::Lan
+            }
+        }
+        BandwidthMode::LowBandwidth => ConnectionType::BroadbandLow,
+    }
+}
+
 fn build_connector_config(
     config: &ConnectConfig,
     creds: &Option<AuthCredentials>,
@@ -149,34 +419,32 @@ fn build_connector_config(
         None => (String::new(), String::new(), None),
     };
 
-    let (color_depth, lossy_compression, connection_type, performance_flags) =
-        match config.bandwidth_mode {
-            BandwidthMode::HighQuality => (
-                32,
-                true,
-                ConnectionType::Lan,
-                PerformanceFlags::ENABLE_FONT_SMOOTHING
-                    | PerformanceFlags::ENABLE_DESKTOP_COMPOSITION
-                    | PerformanceFlags::DISABLE_MENUANIMATIONS,
-            ),
-            BandwidthMode::Balanced => (
-                32,
-                true,
-                ConnectionType::Lan,
-                PerformanceFlags::ENABLE_FONT_SMOOTHING | PerformanceFlags::DISABLE_MENUANIMATIONS,
-            ),
-            BandwidthMode::LowBandwidth => (
-                16,
-                true,
-                ConnectionType::BroadbandLow,
-                PerformanceFlags::DISABLE_WALLPAPER
-                    | PerformanceFlags::DISABLE_FULLWINDOWDRAG
-                    | PerformanceFlags::DISABLE_MENUANIMATIONS
-                    | PerformanceFlags::DISABLE_THEMING
-                    | PerformanceFlags::DISABLE_CURSOR_SHADOW
-                    | PerformanceFlags::DISABLE_CURSORSETTINGS,
-            ),
-        };
+    let connection_type =
+        resolve_connection_type(config.bandwidth_mode, network_autodetect_enabled());
+    let (color_depth, lossy_compression, performance_flags) = match config.bandwidth_mode {
+        BandwidthMode::HighQuality => (
+            32,
+            true,
+            PerformanceFlags::ENABLE_FONT_SMOOTHING
+                | PerformanceFlags::ENABLE_DESKTOP_COMPOSITION
+                | PerformanceFlags::DISABLE_MENUANIMATIONS,
+        ),
+        BandwidthMode::Balanced => (
+            32,
+            true,
+            PerformanceFlags::ENABLE_FONT_SMOOTHING | PerformanceFlags::DISABLE_MENUANIMATIONS,
+        ),
+        BandwidthMode::LowBandwidth => (
+            16,
+            true,
+            PerformanceFlags::DISABLE_WALLPAPER
+                | PerformanceFlags::DISABLE_FULLWINDOWDRAG
+                | PerformanceFlags::DISABLE_MENUANIMATIONS
+                | PerformanceFlags::DISABLE_THEMING
+                | PerformanceFlags::DISABLE_CURSOR_SHADOW
+                | PerformanceFlags::DISABLE_CURSORSETTINGS,
+        ),
+    };
 
     let codecs = client_codecs_capabilities(&[]).unwrap_or_else(|_| BitmapCodecs(Vec::new()));
 
@@ -225,7 +493,11 @@ fn build_connector_config(
         performance_flags,
         license_cache: None,
         timezone_info: TimezoneInfo::default(),
-        compression_type: Some(CompressionType::K64),
+        compression_type: if matches!(config.bandwidth_mode, BandwidthMode::HighQuality) {
+            None
+        } else {
+            Some(CompressionType::K64)
+        },
         enable_server_pointer: config.enable_server_pointer,
         pointer_software_rendering: config.pointer_software_rendering,
         multitransport_flags: None,
@@ -515,6 +787,11 @@ mod tests {
     use tokio::sync::Notify;
 
     #[test]
+    fn hardware_h264_decode_enabled_by_default() {
+        assert!(hardware_h264_decode_enabled());
+    }
+
+    #[test]
     fn connector_config_enables_egfx_rdp10_h264_and_bandwidth_modes() {
         assert!(OpenH264Decoder::new().is_ok(), "bundled OpenH264 decoder must initialize");
 
@@ -545,28 +822,33 @@ mod tests {
         assert_eq!(bmp_hq.color_depth, 32);
         assert!(bmp_hq.lossy_compression);
         assert_eq!(cfg_hq.connection_type, ConnectionType::Lan);
+        assert_eq!(cfg_hq.compression_type, None);
         assert!(
             cfg_hq
                 .performance_flags
                 .contains(PerformanceFlags::ENABLE_DESKTOP_COMPOSITION)
         );
-        let hq_caps = AerEgfxHandler {
-            bandwidth_mode: BandwidthMode::HighQuality,
-        }
-        .capabilities();
+        // All bandwidth modes share the same capability set.
+        let caps = AerEgfxHandler.capabilities();
         assert!(
-            hq_caps.iter().any(|c| matches!(c, EgfxCapabilitySet::V10_7 { .. })),
-            "HighQuality must advertise V10_7 AVC444 capability"
+            caps.iter().any(|c| matches!(
+                c,
+                EgfxCapabilitySet::V10_7 { flags }
+                    if flags.contains(CapabilitiesV107Flags::AVC_THIN_CLIENT)
+            )),
+            "HighQuality, Balanced, and LowBandwidth must advertise V10_7 + AVC_THIN_CLIENT"
         );
-
-        let bal_caps = AerEgfxHandler {
-            bandwidth_mode: BandwidthMode::Balanced,
-        }
-        .capabilities();
         assert!(
-            bal_caps.iter().any(|c| matches!(c, EgfxCapabilitySet::V8_1 { .. }))
-                && !bal_caps.iter().any(|c| matches!(c, EgfxCapabilitySet::V10_7 { .. })),
-            "Balanced must advertise single-stream AVC420 V8_1 capability"
+            caps.iter().any(|c| matches!(
+                c,
+                EgfxCapabilitySet::V10_3 { flags }
+                    if flags.contains(CapabilitiesV103Flags::AVC_THIN_CLIENT)
+            )),
+            "HighQuality, Balanced, and LowBandwidth must advertise V10_3 + AVC_THIN_CLIENT"
+        );
+        assert!(
+            caps.iter().any(|c| matches!(c, EgfxCapabilitySet::V8_1 { .. })),
+            "All bandwidth modes must retain the V8_1 AVC420 fallback"
         );
 
         let cfg_low = build_connector_config(
@@ -585,6 +867,35 @@ mod tests {
             cfg_low
                 .performance_flags
                 .contains(PerformanceFlags::DISABLE_WALLPAPER)
+        );
+    }
+
+    #[test]
+    fn resolve_connection_type_forces_lan_unless_autodetect_enabled() {
+        assert_eq!(
+            resolve_connection_type(BandwidthMode::Balanced, false),
+            ConnectionType::Lan
+        );
+        assert_eq!(
+            resolve_connection_type(BandwidthMode::HighQuality, false),
+            ConnectionType::Lan
+        );
+        assert_eq!(
+            resolve_connection_type(BandwidthMode::LowBandwidth, false),
+            ConnectionType::BroadbandLow
+        );
+
+        assert_eq!(
+            resolve_connection_type(BandwidthMode::Balanced, true),
+            ConnectionType::Autodetect
+        );
+        assert_eq!(
+            resolve_connection_type(BandwidthMode::HighQuality, true),
+            ConnectionType::Autodetect
+        );
+        assert_eq!(
+            resolve_connection_type(BandwidthMode::LowBandwidth, true),
+            ConnectionType::BroadbandLow
         );
     }
 

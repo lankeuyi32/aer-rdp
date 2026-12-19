@@ -12,17 +12,19 @@ use ironrdp_svc::SvcProcessorMessages;
 use ironrdp_tokio::FramedWrite;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Notify, mpsc};
-use tracing::{debug, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::audio::AudioJitterBuffer;
 use crate::connector::{ConnectedSession, connect_and_activate, run_deactivation_reactivation};
-use crate::frame_present::{ActiveFramebuffer, get_global_frame_present_sink};
+use crate::frame_present::{
+    ActiveFramebuffer, get_global_frame_present_sink, retained_frame_for,
+};
 use crate::framebuffer::{DirtyRect, DirtyRegions, Framebuffer, PublishedFramebuffer};
 use crate::input::InputController;
 use crate::rdpsnd::{ActiveAudioRoute, AerRdpsndProcessor};
 use crate::types::{
-    AudioReadStats, AuthCredentials, CertInfo, CertTrustDecision, ConnectConfig, CoreError,
-    SessionCommand, SessionEvent, SessionState,
+    AudioReadStats, AuthCredentials, BandwidthMode, CertInfo, CertTrustDecision, ConnectConfig,
+    CoreError, SessionCommand, SessionEvent, SessionState,
 };
 
 #[derive(Clone)]
@@ -114,10 +116,26 @@ impl SessionHandle {
 
     pub fn snapshot_rgba(&self) -> (u16, u16, Vec<u8>) {
         let fb = self.framebuffer.read().expect("framebuffer lock");
+        if fb.is_ready() {
+            return (fb.width(), fb.height(), fb.data().to_vec());
+        }
+        drop(fb);
+        if let Some(frame) = retained_frame_for(&self.framebuffer) {
+            return frame;
+        }
+        let fb = self.framebuffer.read().expect("framebuffer lock");
         (fb.width(), fb.height(), fb.data().to_vec())
     }
 
     pub fn with_framebuffer_rgba<R>(&self, f: impl FnOnce(u16, u16, &[u8]) -> R) -> R {
+        let fb = self.framebuffer.read().expect("framebuffer lock");
+        if fb.is_ready() {
+            return f(fb.width(), fb.height(), fb.data());
+        }
+        drop(fb);
+        if let Some((w, h, rgba)) = retained_frame_for(&self.framebuffer) {
+            return f(w, h, &rgba);
+        }
         let fb = self.framebuffer.read().expect("framebuffer lock");
         f(fb.width(), fb.height(), fb.data())
     }
@@ -128,12 +146,33 @@ impl SessionHandle {
         force_full: bool,
         read: impl FnOnce(u16, u16, &[u8], DirtyRect) -> Option<R>,
     ) -> Option<R> {
+        {
+            let mut fb = self.framebuffer.write().ok()?;
+            if let Some(rect) = fb.take_dirty(force_full) {
+                return read(fb.width(), fb.height(), fb.data(), rect);
+            }
+            if !force_full || fb.is_ready() {
+                return None;
+            }
+        }
+        if let Some((w, h, rgba)) = retained_frame_for(&self.framebuffer) {
+            return read(w, h, &rgba, DirtyRect { x: 0, y: 0, w, h });
+        }
+        // Re-check in case a concurrent sink detach flushed the latest frame into `fb`.
         let mut fb = self.framebuffer.write().ok()?;
         let rect = fb.take_dirty(force_full)?;
         read(fb.width(), fb.height(), fb.data(), rect)
     }
 
     pub fn framebuffer_sha256_hex(&self) -> String {
+        let fb = self.framebuffer.read().expect("framebuffer lock");
+        if fb.is_ready() {
+            return fb.sha256_hex();
+        }
+        drop(fb);
+        if let Some((_, _, rgba)) = retained_frame_for(&self.framebuffer) {
+            return crate::cert_sha256_hex(&rgba);
+        }
         let fb = self.framebuffer.read().expect("framebuffer lock");
         fb.sha256_hex()
     }
@@ -304,6 +343,7 @@ fn flush_staged_frame(
         return;
     }
 
+    crate::stats::record_frame_published();
     let (full, presented_directly) = published_fb.publish(decode_fb, staged.dirty.as_slice());
     staged.last_frame_presented_directly = presented_directly;
     if std::mem::take(&mut staged.announce_resize) {
@@ -415,6 +455,7 @@ async fn run_session_task(
     .build();
 
     let session_start = Instant::now();
+    crate::stats::reset_session_stats();
     let _ = event_tx.send(SessionEvent::SessionStateChanged(SessionState::Active {
         width: cur_width,
         height: cur_height,
@@ -422,7 +463,9 @@ async fn run_session_task(
 
     let mut staged = StagedFrame::default();
     let mut has_frame_markers = false;
+    const MAX_CONSECUTIVE_PRIORITY_CMDS: u8 = 8;
     let mut deferred_cmd: Option<SessionCommand> = None;
+    let mut consecutive_priority_cmds: u8 = 0;
 
     loop {
         // A ready socket or command queue must not delay an expired frame deadline.
@@ -439,7 +482,20 @@ async fn run_session_task(
                 false,
             );
         }
+        // Prioritize queued local input over socket reads up to a small burst cap
+        // so bulk text pastes / wheel bursts cannot starve incoming PDUs, and always
+        // detect when all SessionHandles have been dropped.
+        if deferred_cmd.is_none() && consecutive_priority_cmds < MAX_CONSECUTIVE_PRIORITY_CMDS {
+            match cmd_rx.try_recv() {
+                Ok(cmd) => deferred_cmd = Some(cmd),
+                Err(mpsc::error::TryRecvError::Empty) => {}
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+        let allow_pdu_read =
+            deferred_cmd.is_none() || consecutive_priority_cmds >= MAX_CONSECUTIVE_PRIORITY_CMDS;
         tokio::select! {
+            biased;
 
             _ = confirm_notify.notified() => {
                 let confirms = {
@@ -491,7 +547,8 @@ async fn run_session_task(
                 }
             }
 
-            pdu_res = framed.read_pdu() => {
+            pdu_res = framed.read_pdu(), if allow_pdu_read => {
+                consecutive_priority_cmds = 0;
                 match pdu_res {
                     Ok((action, frame)) => {
                         let prescan_sync = if action == Action::FastPath {
@@ -515,8 +572,14 @@ async fn run_session_task(
                                 false,
                             );
                         }
+                        let process_started = Instant::now();
                         let outputs = active_stage.process(
                             decode_fb.image_mut(), action, &frame, framed.last_read_at(),
+                        );
+                        crate::stats::record_pdu(
+                            frame.len(),
+                            process_started.elapsed(),
+                            action == Action::FastPath,
                         );
 
                         if let Some((new_w, new_h)) = decode_fb.sync_dimensions_from_image() {
@@ -602,6 +665,9 @@ async fn run_session_task(
                                 ActiveStageOutput::DeactivateAll => {
                                     do_deactivate = true;
                                 }
+                                ActiveStageOutput::AutoDetect(req) => {
+                                    info!(?req, "RDP network characteristics auto-detect result");
+                                }
                                 ActiveStageOutput::Terminate(reason) => {
                                     terminate_reason = Some(reason.description());
                                 }
@@ -644,7 +710,14 @@ async fn run_session_task(
                                 prescan_sync || saw_fastpath_frame_ack,
                             );
                         } else if !staged.dirty.is_empty() && staged.deadline.is_none() {
-                            let hold_ms = if has_frame_markers { 8 } else { 4 };
+                            let hold_ms = match config.bandwidth_mode {
+                                BandwidthMode::HighQuality => {
+                                    if has_frame_markers { 2 } else { 1 }
+                                }
+                                BandwidthMode::Balanced | BandwidthMode::LowBandwidth => {
+                                    if has_frame_markers { 8 } else { 4 }
+                                }
+                            };
                             staged.deadline =
                                 Some(tokio::time::Instant::now() + Duration::from_millis(hold_ms));
                         }
@@ -748,6 +821,7 @@ async fn run_session_task(
                 let Some(cmd) = cmd else {
                     break;
                 };
+                consecutive_priority_cmds = consecutive_priority_cmds.saturating_add(1);
                 match cmd {
                     SessionCommand::SendPointer {
                         mut x,
@@ -963,8 +1037,11 @@ mod tests {
         assert_eq!(published.0.write().unwrap().take_dirty(true), None);
     }
 
+    static SINK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn direct_presentation_reports_first_frame_resize_and_fallback() {
+        let _serial = SINK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use std::sync::atomic::{AtomicBool, Ordering};
 
         use crate::{FramePresentSink, latest_published_frame, set_global_frame_present_sink};
@@ -975,7 +1052,13 @@ mod tests {
         }
 
         impl FramePresentSink for TestSink {
-            fn present_rgba(&self, width: u16, height: u16, rgba: &[u8]) -> bool {
+            fn present_rgba(
+                &self,
+                width: u16,
+                height: u16,
+                rgba: &[u8],
+                _dirty: &[DirtyRect],
+            ) -> bool {
                 let published = self
                     .framebuffer
                     .try_write()
@@ -1045,6 +1128,130 @@ mod tests {
             Ok(SessionEvent::FrameUpdated { dirty_w: 1, .. })
         ));
         drop(published);
+        assert!(latest_published_frame().is_none());
+    }
+
+    #[test]
+    fn retaining_direct_sink_skips_published_copy_and_recovers_on_fallback() {
+        let _serial = SINK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use crate::{FramePresentSink, latest_published_frame, set_global_frame_present_sink};
+
+        struct RetainingSink {
+            succeeds: AtomicBool,
+            cleared: AtomicUsize,
+            last: Mutex<Option<(u16, u16, Vec<u8>)>>,
+        }
+
+        impl FramePresentSink for RetainingSink {
+            fn present_rgba(
+                &self,
+                width: u16,
+                height: u16,
+                rgba: &[u8],
+                _dirty: &[DirtyRect],
+            ) -> bool {
+                if !self.succeeds.load(Ordering::Relaxed) {
+                    return false;
+                }
+                *self.last.lock().unwrap() = Some((width, height, rgba.to_vec()));
+                true
+            }
+
+            fn retains_latest_frame(&self) -> bool {
+                true
+            }
+
+            fn latest_frame(&self) -> Option<(u16, u16, Vec<u8>)> {
+                self.last.lock().unwrap().clone()
+            }
+
+            fn clear_latest_frame(&self) {
+                self.cleared.fetch_add(1, Ordering::Relaxed);
+                *self.last.lock().unwrap() = None;
+            }
+        }
+
+        struct ResetSink;
+        impl Drop for ResetSink {
+            fn drop(&mut self) {
+                set_global_frame_present_sink(None);
+            }
+        }
+
+        let sink = Arc::new(RetainingSink {
+            succeeds: AtomicBool::new(true),
+            cleared: AtomicUsize::new(0),
+            last: Mutex::new(None),
+        });
+        let _reset = ResetSink;
+        set_global_frame_present_sink(Some(sink.clone()));
+
+        let published = ActiveFramebuffer(Arc::new(RwLock::new(PublishedFramebuffer::new(4, 4))));
+        let sentinel = [0xAA, 0xBB, 0xCC, 0xFF].repeat(4 * 4);
+        let full = DirtyRect {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 4,
+        };
+        published
+            .0
+            .write()
+            .unwrap()
+            .commit_rgba_slice(4, 4, &sentinel, full);
+
+        let decoded = Framebuffer::new(4, 4);
+        let dirty = [DirtyRect {
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+        }];
+
+        let (reported, direct) = published.publish(&decoded, &dirty);
+        assert!(direct);
+        assert_eq!(reported, Some(full));
+        // Fallback buffer stays unready and keeps its sentinel pixels (copy skipped).
+        assert!(!published.0.read().unwrap().is_ready());
+        assert_eq!(&published.0.read().unwrap().data()[0..4], &[0xAA, 0xBB, 0xCC, 0xFF]);
+        assert_eq!(latest_published_frame().unwrap().2[0..4], [0, 0, 0, 0]);
+
+        // Second frame of same size produces no full-frame/resize notification.
+        let (reported2, direct2) = published.publish(&decoded, &dirty);
+        assert!(direct2);
+        assert_eq!(reported2, None);
+        assert_eq!(
+            retained_frame_for(&published.0).unwrap().2[0..4],
+            [0, 0, 0, 0]
+        );
+
+        // Detaching the retaining sink writes its latest frame back so software
+        // fallback (forceFull pull on a static desktop) never renders black.
+        set_global_frame_present_sink(None);
+        assert!(published.0.read().unwrap().is_ready());
+        assert_eq!(&published.0.read().unwrap().data()[0..4], &[0, 0, 0, 0]);
+        assert_eq!(published.0.write().unwrap().take_dirty(true), Some(full));
+
+        // Re-attach, reset fallback to unready sentinel, and verify publish failure fallback.
+        set_global_frame_present_sink(Some(sink.clone()));
+        published.0.write().unwrap().resize(8, 8);
+        published.0.write().unwrap().resize(4, 4);
+        published
+            .0
+            .write()
+            .unwrap()
+            .commit_rgba_slice(4, 4, &sentinel, full);
+        sink.succeeds.store(false, Ordering::Relaxed);
+        let (reported_fb, direct_fb) = published.publish(&decoded, &dirty);
+        assert!(!direct_fb);
+        assert_eq!(reported_fb, Some(full));
+        assert!(published.0.read().unwrap().is_ready());
+        assert_eq!(&published.0.read().unwrap().data()[0..4], &[0, 0, 0, 0]);
+
+        drop(published);
+        assert_eq!(sink.cleared.load(Ordering::Relaxed), 1);
         assert!(latest_published_frame().is_none());
     }
 

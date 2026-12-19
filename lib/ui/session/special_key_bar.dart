@@ -22,12 +22,15 @@ class SpecialKeyBar extends StatelessWidget {
     this.bottomSafeInset = 0.0,
     this.layout,
     this.onDisconnect,
+    this.statsVisible = false,
+    this.onToggleStats,
   });
 
   static const double singleRowHeight = 42.0;
   static const double twoRowHeight = 63.0;
   static const double barHeight = singleRowHeight;
   static const double expandedPanelHeight = 204.0;
+  static const double splitBreakpoint = 720.0;
   static const double _trayHeaderHeight = 40.0;
 
   static double dockHeightForRows(int dockRows) =>
@@ -58,6 +61,8 @@ class SpecialKeyBar extends StatelessWidget {
   final VoidCallback? onToggleExpanded;
   final double bottomSafeInset;
   final ShortcutLayout? layout;
+  final bool statsVisible;
+  final VoidCallback? onToggleStats;
   final VoidCallback? onDisconnect;
 
   void _sendShortcut(ShortcutItem item) {
@@ -119,6 +124,52 @@ class SpecialKeyBar extends StatelessWidget {
       child: Row(
         mainAxisAlignment: MainAxisAlignment.end,
         children: [
+          if (onToggleStats case final toggleStats?) ...[
+            Tooltip(
+              message: statsVisible ? '隐藏性能数据' : '显示性能数据',
+              child: InkWell(
+                key: AerKeys.specialKeyBarStatsToggle,
+                borderRadius: BorderRadius.circular(16),
+                onTap: toggleStats,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: statsVisible
+                        ? colors.primaryContainer
+                        : colors.surfaceContainerHighest,
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.speed,
+                        size: 16,
+                        color: statsVisible
+                            ? colors.onPrimaryContainer
+                            : colors.onSurfaceVariant,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        '性能',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: statsVisible
+                              ? colors.onPrimaryContainer
+                              : colors.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+          ],
           Tooltip(
             message: '断开连接',
             child: InkWell(
@@ -271,19 +322,124 @@ class ShortcutBarSurface extends StatelessWidget {
   final VoidCallback? onToggleExpanded;
   final double bottomSafeInset;
 
+  static int _unitForWidget(Widget widget) {
+    if (widget is ShortcutKeycap) {
+      return ShortcutKeycap.spanFor(label: widget.label, icon: widget.icon);
+    }
+    return 1;
+  }
+
   static int _unitsForWidgets(List<Widget> widgets) {
     var units = 0;
     for (final widget in widgets) {
-      if (widget is ShortcutKeycap) {
-        units += ShortcutKeycap.spanFor(
-          label: widget.label,
-          icon: widget.icon,
-        );
-      } else {
-        units += 1;
-      }
+      units += _unitForWidget(widget);
     }
     return units;
+  }
+
+  static (List<Widget>, List<Widget>)? _splitBalanced(List<Widget> widgets) {
+    if (widgets.length < 2) return null;
+    final total = _unitsForWidgets(widgets);
+    if (total < 2) return null;
+    final target = total / 2.0;
+    var acc = 0;
+    var bestIndex = 1;
+    var bestDiff = double.infinity;
+    for (var i = 0; i < widgets.length - 1; i++) {
+      acc += _unitForWidget(widgets[i]);
+      final diff = (acc - target).abs();
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestIndex = i + 1;
+      }
+    }
+    return (widgets.sublist(0, bestIndex), widgets.sublist(bestIndex));
+  }
+
+  static Set<int> _unitBoundaries(List<Widget> widgets) {
+    final boundaries = <int>{};
+    var acc = 0;
+    for (final widget in widgets) {
+      acc += _unitForWidget(widget);
+      boundaries.add(acc);
+    }
+    return boundaries;
+  }
+
+  static (List<Widget>, List<Widget>) _sliceAtUnitColumn(
+    List<Widget> widgets,
+    int targetCol,
+  ) {
+    var acc = 0;
+    var splitIndex = 0;
+    while (splitIndex < widgets.length && acc < targetCol) {
+      acc += _unitForWidget(widgets[splitIndex]);
+      splitIndex++;
+    }
+    return (widgets.sublist(0, splitIndex), widgets.sublist(splitIndex));
+  }
+
+  /// Splits two rows at a shared grid-unit column boundary near the midpoint so
+  /// vertically paired keys (such as ↑ and ↓) stay column-aligned.
+  static (List<Widget>, List<Widget>, List<Widget>, List<Widget>)?
+  _splitRowsAtSharedColumn(List<Widget> topRow, List<Widget> bottomRow) {
+    final topTotal = _unitsForWidgets(topRow);
+    final bottomTotal = _unitsForWidgets(bottomRow);
+    final totalCols = math.max(topTotal, bottomTotal);
+    if (totalCols < 2) return null;
+
+    int? pickBest(Iterable<int> candidates) {
+      int? chosen;
+      var chosenDiff = double.infinity;
+      final target = totalCols / 2.0;
+      for (final col in candidates) {
+        final diff = (col - target).abs();
+        if (diff < chosenDiff) {
+          chosenDiff = diff;
+          chosen = col;
+        }
+      }
+      return chosen;
+    }
+
+    int? bestCol;
+    if (bottomRow.isEmpty) {
+      bestCol = pickBest(_unitBoundaries(topRow).where((c) => c > 0 && c < topTotal));
+    } else if (topRow.isEmpty) {
+      bestCol = pickBest(
+        _unitBoundaries(bottomRow).where((c) => c > 0 && c < bottomTotal),
+      );
+    } else {
+      final minTotal = math.min(topTotal, bottomTotal);
+      final shared = _unitBoundaries(
+        topRow,
+      ).intersection(_unitBoundaries(bottomRow)).where((c) => c > 0 && c < minTotal);
+      bestCol = pickBest(shared);
+      // If one row is much shorter than the other (e.g. 2 vs 8 units), splitting
+      // strictly inside `minTotal` creates a heavily skewed dock; allow splitting
+      // along the longer row's boundary (keeping the short row on the left).
+      final target = totalCols / 2.0;
+      if ((bestCol == null || (bestCol - target).abs() > totalCols * 0.25) &&
+          minTotal < totalCols) {
+        final longer = topTotal >= bottomTotal ? topRow : bottomRow;
+        final fallbackCol = pickBest(
+          _unitBoundaries(longer).where((c) => c >= minTotal && c < totalCols),
+        );
+        if (fallbackCol != null &&
+            (bestCol == null ||
+                (fallbackCol - target).abs() < (bestCol - target).abs())) {
+          bestCol = fallbackCol;
+        }
+      }
+      if (bestCol != null && (bestCol - target).abs() > totalCols * 0.35) {
+        return null;
+      }
+    }
+    if (bestCol == null) return null;
+
+    final (topLeft, topRight) = _sliceAtUnitColumn(topRow, bestCol);
+    final (bottomLeft, bottomRight) = _sliceAtUnitColumn(bottomRow, bestCol);
+    return (topLeft, topRight, bottomLeft, bottomRight);
   }
 
   Widget _buildTray(BuildContext context) {
@@ -298,7 +454,7 @@ class ShortcutBarSurface extends StatelessWidget {
               gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                 crossAxisCount: (constraints.maxWidth / 64)
                     .floor()
-                    .clamp(1, 6)
+                    .clamp(1, 10)
                     .toInt(),
                 mainAxisExtent: ShortcutKeycap.height,
                 mainAxisSpacing: 6,
@@ -480,86 +636,258 @@ class ShortcutBarSurface extends StatelessWidget {
     );
   }
 
+  List<Widget> _buildRightControlWidgets(
+    ColorScheme colors, {
+    required bool hasKeyboard,
+    required bool hasExpand,
+  }) {
+    final hasRightControls = hasKeyboard || hasExpand;
+    if (dockRows != 2) {
+      return [
+        ?dockAddKey,
+        if (hasKeyboard) _buildKeyboardButton(colors, compact: false),
+        if (hasExpand) _buildExpandButton(colors, compact: false),
+        if (hasRightControls) const SizedBox(width: 4),
+      ];
+    }
+    if (!hasRightControls) return const [];
+    return [
+      Container(
+        width: 1,
+        margin: const EdgeInsets.symmetric(vertical: 6),
+        color: colors.outlineVariant.withValues(alpha: 0.6),
+      ),
+      SizedBox(
+        width: 36,
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          mainAxisSize: MainAxisSize.min,
+          spacing: 2,
+          children: [
+            if (hasExpand) _buildExpandButton(colors, compact: true),
+            if (hasKeyboard) _buildKeyboardButton(colors, compact: true),
+          ],
+        ),
+      ),
+    ];
+  }
+
+  Widget? _buildSplitDock(
+    ColorScheme colors, {
+    required double maxWidth,
+    required bool hasKeyboard,
+    required bool hasExpand,
+  }) {
+    const edgePadding = 8.0;
+    const minGap = 48.0;
+    final hasRightControls = hasKeyboard || hasExpand;
+    final rightControls = _buildRightControlWidgets(
+      colors,
+      hasKeyboard: hasKeyboard,
+      hasExpand: hasExpand,
+    );
+    final double controlsWidth = !hasRightControls
+        ? 0.0
+        : dockRows == 2
+        ? 43.0
+        : (hasKeyboard ? 48.0 : 0.0) + (hasExpand ? 48.0 : 0.0) + 4.0;
+    final groupMax = math.max(0.0, (maxWidth - edgePadding * 2 - minGap) / 2);
+
+    final Widget leftGroup;
+    final Widget rightGroup;
+    if (dockRows != 2) {
+      final allItems = modifierKeys.isEmpty
+          ? dockKeys
+          : [...dockKeys.take(2), ...modifierKeys, ...dockKeys.skip(2)];
+      final split = _splitBalanced(allItems);
+      if (split == null) return null;
+      final (leftItems, rightItems) = split;
+      leftGroup = Row(
+        mainAxisSize: MainAxisSize.min,
+        spacing: 5,
+        children: leftItems,
+      );
+      rightGroup = Row(
+        mainAxisSize: MainAxisSize.min,
+        spacing: 5,
+        children: rightItems,
+      );
+    } else {
+      final List<Widget> topRow;
+      final List<Widget> bottomRow;
+      if (dockRow2Keys case final row2?) {
+        topRow = dockKeys;
+        bottomRow = row2;
+      } else {
+        final allItems = modifierKeys.isEmpty
+            ? dockKeys
+            : [...dockKeys.take(2), ...modifierKeys, ...dockKeys.skip(2)];
+        final splitIndex = (allItems.length + 1) ~/ 2;
+        topRow = allItems.sublist(0, splitIndex);
+        bottomRow = allItems.sublist(splitIndex);
+      }
+      final split = _splitRowsAtSharedColumn(topRow, bottomRow);
+      if (split == null) return null;
+      final (topLeft, topRight, bottomLeft, bottomRight) = split;
+
+      Widget buildTwoRowGroup(List<Widget> r1, List<Widget> r2) =>
+          CompactDockGrid(
+            unitWidth: ShortcutKeycap.splitUnitWidth,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                spacing: 3,
+                children: [
+                  if (r1.isNotEmpty)
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      spacing: ShortcutKeycap.compactSpacing,
+                      children: r1,
+                    ),
+                  if (r2.isNotEmpty)
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      spacing: ShortcutKeycap.compactSpacing,
+                      children: r2,
+                    ),
+                ],
+              ),
+            ),
+          );
+
+      leftGroup = buildTwoRowGroup(topLeft, bottomLeft);
+      rightGroup = buildTwoRowGroup(topRight, bottomRight);
+    }
+
+    Widget bounded(Widget child, double max) => ConstrainedBox(
+      constraints: BoxConstraints(maxWidth: math.max(0.0, max)),
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: child,
+      ),
+    );
+
+    // Both groups hug the screen edges; all remaining width becomes the gap.
+    return Padding(
+      padding: EdgeInsets.only(
+        left: edgePadding,
+        right: hasRightControls ? 0.0 : edgePadding,
+      ),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          bounded(leftGroup, groupMax),
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              bounded(rightGroup, groupMax - controlsWidth),
+              if (dockRows == 2 && hasRightControls) const SizedBox(width: 6),
+              ...rightControls,
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final hasKeyboard = showKeyboard || onToggleKeyboard != null;
     final hasExpand = onToggleExpanded != null;
-    final hasRightControls = hasKeyboard || hasExpand;
-    return Opacity(
-      opacity: docked ? 1.0 : 0.96,
-      child: Material(
-        key: AerKeys.specialKeyBar,
-        color: colors.surfaceContainerHigh,
-        elevation: 6,
-        shadowColor: colors.shadow,
-        borderRadius: docked ? BorderRadius.zero : BorderRadius.circular(24),
-        clipBehavior: Clip.antiAlias,
-        child: Padding(
-          padding: EdgeInsets.only(bottom: bottomSafeInset),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (expanded) _buildTray(context),
-              SizedBox(
-                height: SpecialKeyBar.dockHeightForRows(dockRows),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: LayoutBuilder(
-                        builder: (context, constraints) {
-                          final horizontalPadding = dockRows == 2 ? 6.0 : 8.0;
-                          final availableWidth = math.max(
-                            0.0,
-                            constraints.maxWidth - horizontalPadding * 2,
-                          );
-                          return SingleChildScrollView(
-                            controller: dockScrollController,
-                            scrollDirection: Axis.horizontal,
-                            padding: EdgeInsets.symmetric(
-                              horizontal: horizontalPadding,
+    final isEditing =
+        dockAddKey != null ||
+        dockRow2AddKey != null ||
+        dockRow1DropZoneBuilder != null ||
+        dockRow2DropZoneBuilder != null ||
+        trayDropZoneBuilder != null;
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final Widget? splitDock =
+            docked &&
+                !isEditing &&
+                constraints.maxWidth >= SpecialKeyBar.splitBreakpoint
+            ? _buildSplitDock(
+                colors,
+                maxWidth: constraints.maxWidth,
+                hasKeyboard: hasKeyboard,
+                hasExpand: hasExpand,
+              )
+            : null;
+
+        return Opacity(
+          opacity: docked ? 1.0 : 0.96,
+          child: Material(
+            key: AerKeys.specialKeyBar,
+            color: colors.surfaceContainerHigh,
+            elevation: 6,
+            shadowColor: colors.shadow,
+            borderRadius: docked ? BorderRadius.zero : BorderRadius.circular(24),
+            clipBehavior: Clip.antiAlias,
+            child: Padding(
+              padding: EdgeInsets.only(bottom: bottomSafeInset),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (expanded)
+                    isEditing ||
+                            constraints.maxWidth < SpecialKeyBar.splitBreakpoint
+                        ? _buildTray(context)
+                        : Center(
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 920),
+                              child: _buildTray(context),
                             ),
-                            child: _buildDockItems(context, availableWidth),
-                          );
-                        },
-                      ),
-                    ),
-                    if (dockRows != 2) ...[
-                      ?dockAddKey,
-                      if (hasKeyboard)
-                        _buildKeyboardButton(colors, compact: false),
-                      if (hasExpand)
-                        _buildExpandButton(colors, compact: false),
-                      if (hasRightControls) const SizedBox(width: 4),
-                    ] else if (hasRightControls) ...[
-                      Container(
-                        width: 1,
-                        margin: const EdgeInsets.symmetric(vertical: 6),
-                        color: colors.outlineVariant.withValues(alpha: 0.6),
-                      ),
-                      SizedBox(
-                        width: 36,
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          mainAxisSize: MainAxisSize.min,
-                          spacing: 2,
+                          ),
+                  SizedBox(
+                    height: SpecialKeyBar.dockHeightForRows(dockRows),
+                    child:
+                        splitDock ??
+                        Row(
                           children: [
-                            if (hasExpand)
-                              _buildExpandButton(colors, compact: true),
-                            if (hasKeyboard)
-                              _buildKeyboardButton(colors, compact: true),
+                            Expanded(
+                              child: LayoutBuilder(
+                                builder: (context, innerConstraints) {
+                                  final horizontalPadding =
+                                      dockRows == 2 ? 6.0 : 8.0;
+                                  final availableWidth = math.max(
+                                    0.0,
+                                    innerConstraints.maxWidth -
+                                        horizontalPadding * 2,
+                                  );
+                                  return SingleChildScrollView(
+                                    controller: dockScrollController,
+                                    scrollDirection: Axis.horizontal,
+                                    padding: EdgeInsets.symmetric(
+                                      horizontal: horizontalPadding,
+                                    ),
+                                    child: _buildDockItems(
+                                      context,
+                                      availableWidth,
+                                    ),
+                                  );
+                                },
+                              ),
+                            ),
+                            ..._buildRightControlWidgets(
+                              colors,
+                              hasKeyboard: hasKeyboard,
+                              hasExpand: hasExpand,
+                            ),
                           ],
                         ),
-                      ),
-                    ],
-                  ],
-                ),
+                  ),
+                ],
               ),
-            ],
+            ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 }
@@ -619,6 +947,7 @@ class ShortcutKeycap extends StatelessWidget {
   static const double height = 31;
   static const double compactHeight = 26;
   static const double compactUnitWidth = 38.0;
+  static const double splitUnitWidth = 44.0;
   static const double compactSpacing = 4.0;
   static const _borderRadius = BorderRadius.all(Radius.circular(16));
   static const _compactBorderRadius = BorderRadius.all(Radius.circular(12));

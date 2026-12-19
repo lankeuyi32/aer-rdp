@@ -31,6 +31,8 @@ android {
     packaging {
         jniLibs {
             excludes += listOf("**/armeabi-v7a/**", "**/x86/**")
+            // Cargo already strips debuginfo; keep the symbol table so device profiles show function names.
+            keepDebugSymbols += listOf("**/librdp_ffi.so")
         }
     }
 

@@ -23,6 +23,8 @@ void main() {
           scale: 1.5,
           orientationLock: OrientationLock.landscape,
           stretchToFill: false,
+          networkAutoDetect: true,
+          hardwareDecode: true,
         ),
         audioConfig: const AudioConfig(mode: AudioMode.local),
         inputConfig: const InputConfig(
@@ -52,11 +54,21 @@ void main() {
       expect(parsed.displayConfig.mode, DisplayMode.custom);
       expect(parsed.displayConfig.width, 1920);
       expect(parsed.displayConfig.stretchToFill, isFalse);
+      expect(parsed.displayConfig.networkAutoDetect, isTrue);
+      expect(parsed.displayConfig.hardwareDecode, isTrue);
       expect(parsed.displayConfig, profile.displayConfig);
       expect(parsed.displayConfig.hashCode, profile.displayConfig.hashCode);
       expect(parsed.displayConfig.copyWith(), profile.displayConfig);
       expect(
         parsed.displayConfig.copyWith(stretchToFill: true),
+        isNot(profile.displayConfig),
+      );
+      expect(
+        parsed.displayConfig.copyWith(networkAutoDetect: false),
+        isNot(profile.displayConfig),
+      );
+      expect(
+        parsed.displayConfig.copyWith(hardwareDecode: false),
         isNot(profile.displayConfig),
       );
       expect(parsed.inputConfig.swapButtons, isTrue);
@@ -81,6 +93,87 @@ void main() {
         final result = ProfileValidator.validateBundleJson(payload);
         expect(result.isValid, isFalse);
         expect(result.errors.single, contains('displayConfig.stretchToFill'));
+      }
+    });
+
+    test('defaults networkAutoDetect to false and roundtrips when enabled', () {
+      const profile = ConnectionProfile(id: 'p-1', name: 'PC', host: 'pc');
+      expect(profile.displayConfig.networkAutoDetect, isFalse);
+      final map = profile.displayConfig.toJson();
+      expect(map['networkAutoDetect'], isFalse);
+      expect(DisplayConfig.fromJson(map).networkAutoDetect, isFalse);
+
+      final enabled = profile.displayConfig.copyWith(networkAutoDetect: true);
+      expect(enabled.networkAutoDetect, isTrue);
+      final roundtripped = DisplayConfig.fromJson(enabled.toJson());
+      expect(roundtripped, enabled);
+      expect(roundtripped.hashCode, enabled.hashCode);
+    });
+
+    test('rejects non-boolean networkAutoDetect values when present', () {
+      const profile = ConnectionProfile(id: 'p-1', name: 'PC', host: 'pc');
+      for (final value in <Object?>['false', 0, null]) {
+        final payload = jsonEncode({
+          'version': ProfileBundleV1.currentVersion,
+          'profiles': [
+            {
+              ...profile.toJson(),
+              'displayConfig': {
+                ...profile.displayConfig.toJson(),
+                'networkAutoDetect': value,
+              },
+            },
+          ],
+        });
+        final result = ProfileValidator.validateBundleJson(payload);
+        expect(result.isValid, isFalse);
+        expect(
+          result.errors.single,
+          contains('displayConfig.networkAutoDetect'),
+        );
+      }
+    });
+
+    test('defaults hardwareDecode to true and roundtrips when disabled', () {
+      const profile = ConnectionProfile(id: 'p-1', name: 'PC', host: 'pc');
+      expect(profile.displayConfig.hardwareDecode, isTrue);
+      final map = profile.displayConfig.toJson();
+      expect(map['hardwareDecode'], isTrue);
+      expect(DisplayConfig.fromJson(map).hardwareDecode, isTrue);
+
+      final disabled = profile.displayConfig.copyWith(hardwareDecode: false);
+      expect(disabled.hardwareDecode, isFalse);
+      final roundtripped = DisplayConfig.fromJson(disabled.toJson());
+      expect(roundtripped, disabled);
+      expect(roundtripped.hashCode, disabled.hashCode);
+
+      final reenabled = disabled.copyWith(hardwareDecode: true);
+      expect(reenabled.hardwareDecode, isTrue);
+      expect(reenabled, profile.displayConfig);
+      expect(reenabled.hashCode, profile.displayConfig.hashCode);
+    });
+
+    test('rejects non-boolean hardwareDecode values when present', () {
+      const profile = ConnectionProfile(id: 'p-1', name: 'PC', host: 'pc');
+      for (final value in <Object?>['false', 0, null]) {
+        final payload = jsonEncode({
+          'version': ProfileBundleV1.currentVersion,
+          'profiles': [
+            {
+              ...profile.toJson(),
+              'displayConfig': {
+                ...profile.displayConfig.toJson(),
+                'hardwareDecode': value,
+              },
+            },
+          ],
+        });
+        final result = ProfileValidator.validateBundleJson(payload);
+        expect(result.isValid, isFalse);
+        expect(
+          result.errors.single,
+          contains('displayConfig.hardwareDecode'),
+        );
       }
     });
 
@@ -194,6 +287,8 @@ void main() {
       expect(legacyProfile.displayConfig.bandwidthMode, BandwidthMode.balanced);
       expect(legacyProfile.displayConfig.maxBandwidthMbps, 15);
       expect(legacyProfile.displayConfig.stretchToFill, isTrue);
+      expect(legacyProfile.displayConfig.networkAutoDetect, isFalse);
+      expect(legacyProfile.displayConfig.hardwareDecode, isTrue);
       expect(legacyProfile.displayConfig.resolutionMultiplier, 1.0);
       expect(legacyProfile.inputConfig.textInputMode, TextInputMode.scancode);
 
