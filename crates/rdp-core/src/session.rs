@@ -579,7 +579,7 @@ async fn run_session_task(
                             decode_fb.image_mut(), action, &frame, framed.last_read_at(),
                         );
                         if let Some(egfx) = active_stage.get_dvc::<GraphicsPipelineClient>() {
-                            crate::stats::record_egfx_dropped_updates(egfx.dropped_updates());
+                            crate::stats::record_egfx_dropped_updates(egfx.processor().dropped_updates());
                         }
                         crate::stats::record_pdu(
                             frame.len(),
