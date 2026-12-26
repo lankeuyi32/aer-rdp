@@ -28,7 +28,11 @@ pub mod stat {
     pub const UPDATES_PROGRESSIVE: u32 = 19;
     /// Bytes of non-EGFX (fast-path bitmap and surface command) graphics traffic.
     pub const FASTPATH_BYTES: u32 = 20;
-    pub const COUNT: u32 = 21;
+    /// Lifetime count of undecodable EGFX surface updates dropped by `ironrdp-egfx`.
+    pub const EGFX_DROPPED_UPDATES: u32 = 21;
+    /// Initial TCP handshake RTT in microseconds.
+    pub const CONNECT_RTT_US: u32 = 22;
+    pub const COUNT: u32 = 23;
 }
 
 struct SessionStats {
@@ -83,6 +87,14 @@ pub(crate) fn record_egfx_frame() {
     add(stat::EGFX_FRAMES, 1);
 }
 
+pub(crate) fn record_egfx_dropped_updates(total: u64) {
+    STATS.values[stat::EGFX_DROPPED_UPDATES as usize].store(total, Ordering::Relaxed);
+}
+
+pub(crate) fn record_connect_rtt(rtt: Duration) {
+    STATS.values[stat::CONNECT_RTT_US as usize].store(micros(rtt), Ordering::Relaxed);
+}
+
 /// Counts one decoded EGFX update; `kind` is one of the `stat::UPDATES_*` ids.
 pub(crate) fn record_egfx_update(kind: u32) {
     if (stat::UPDATES_AVC420..=stat::UPDATES_PROGRESSIVE).contains(&kind) {
@@ -133,6 +145,8 @@ mod tests {
         record_pdu(50, Duration::from_micros(900), false);
         record_egfx_version(107);
         record_egfx_frame();
+        record_egfx_dropped_updates(3);
+        record_connect_rtt(Duration::from_micros(2500));
         record_egfx_update(stat::UPDATES_AVC420);
         record_egfx_update(stat::FASTPATH_BYTES);
         record_frame_published();
@@ -158,6 +172,8 @@ mod tests {
         assert_eq!(session_stat(stat::FASTPATH_BYTES), 100);
         assert_eq!(session_stat(stat::EGFX_VERSION), 107);
         assert_eq!(session_stat(stat::EGFX_FRAMES), 1);
+        assert_eq!(session_stat(stat::EGFX_DROPPED_UPDATES), 3);
+        assert_eq!(session_stat(stat::CONNECT_RTT_US), 2500);
         assert_eq!(session_stat(stat::UPDATES_AVC420), 1);
         assert_eq!(session_stat(stat::COUNT), 0);
     }

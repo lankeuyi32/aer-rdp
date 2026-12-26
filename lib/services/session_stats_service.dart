@@ -29,7 +29,9 @@ class SessionStatsSample {
   static const int updatesRemoteFx = 18;
   static const int updatesProgressive = 19;
   static const int fastPathBytes = 20;
-  static const int count = 21;
+  static const int egfxDroppedUpdates = 21;
+  static const int connectRttUs = 22;
+  static const int count = 23;
 
   final List<int> values;
   final Duration at;

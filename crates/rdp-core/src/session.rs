@@ -401,6 +401,7 @@ async fn run_session_task(
         mut connection_result,
         cert_info,
         rdpsnd_core,
+        connect_rtt,
     } = match connect_and_activate(
         &config,
         initial_creds,
@@ -456,6 +457,7 @@ async fn run_session_task(
 
     let session_start = Instant::now();
     crate::stats::reset_session_stats();
+    crate::stats::record_connect_rtt(connect_rtt);
     let _ = event_tx.send(SessionEvent::SessionStateChanged(SessionState::Active {
         width: cur_width,
         height: cur_height,
@@ -576,6 +578,9 @@ async fn run_session_task(
                         let outputs = active_stage.process(
                             decode_fb.image_mut(), action, &frame, framed.last_read_at(),
                         );
+                        if let Some(egfx) = active_stage.get_dvc::<GraphicsPipelineClient>() {
+                            crate::stats::record_egfx_dropped_updates(egfx.dropped_updates());
+                        }
                         crate::stats::record_pdu(
                             frame.len(),
                             process_started.elapsed(),

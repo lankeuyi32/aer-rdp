@@ -68,15 +68,19 @@ class _PerfHudState extends State<PerfHud> {
     final graphics = version == 0
         ? '未启用 EGFX'
         : 'RDP ${version ~/ 10}.${version % 10}';
+    final connectRttUs = sample[SessionStatsSample.connectRttUs];
+    final connectRtt = connectRttUs > 0 ? '${ms(connectRttUs)} ms' : '-';
+    final egfxDropped = sample[SessionStatsSample.egfxDroppedUpdates];
     setState(() {
       _lines = [
-        '桌面 ${widget.remoteWidth}×${widget.remoteHeight}',
+        '桌面 ${widget.remoteWidth}×${widget.remoteHeight} · 握手 $connectRtt',
         '收帧 ${rate(SessionStatsSample.framesPublished)} fps · '
             '显示 ${rate(SessionStatsSample.framesPresented)} fps',
         '丢帧 ${rate(SessionStatsSample.framesDropped)}/s · '
             '码率 ${mbps.toStringAsFixed(1)} Mbps',
         '解码 平均 ${average(SessionStatsSample.pduProcessUsTotal, SessionStatsSample.pdus)}'
-            ' · 最大 ${ms(sample[SessionStatsSample.pduProcessUsMax])} ms',
+            ' · 最大 ${ms(sample[SessionStatsSample.pduProcessUsMax])} ms'
+            ' · 丢弃 $egfxDropped',
         'H.264 平均 ${average(SessionStatsSample.h264UsTotal, SessionStatsSample.h264Decodes)}'
             ' · 最大 ${ms(sample[SessionStatsSample.h264UsMax])} ms'
             ' · ${rate(SessionStatsSample.h264Decodes)}/s',

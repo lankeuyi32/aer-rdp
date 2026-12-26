@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,8 @@ use ironrdp_egfx::decode::{
     DecodedFrame, DecoderResult, H264Decoder, OpenH264Decoder, Yuv420Frame,
 };
 use ironrdp_egfx::pdu::{
-    CapabilitiesV8Flags, CapabilitiesV81Flags, CapabilitySet as EgfxCapabilitySet, Codec1Type,
+    CapabilitiesV8Flags, CapabilitiesV81Flags, CapabilitiesV104Flags, CapabilitiesV107Flags,
+    CapabilitySet as EgfxCapabilitySet, Codec1Type,
 };
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
 use ironrdp_pdu::nego::{FailureCode, SecurityProtocol};
@@ -58,12 +60,19 @@ struct AerEgfxHandler {
 impl GraphicsPipelineHandler for AerEgfxHandler {
     fn capabilities(&self) -> Vec<EgfxCapabilitySet> {
         match self.bandwidth_mode {
-            // HighQuality advertises full V10.7..V8 (AVC444 4:4:4 chroma + AVC420 + Progressive).
-            BandwidthMode::HighQuality => {
-                struct DefaultCaps;
-                impl GraphicsPipelineHandler for DefaultCaps {}
-                DefaultCaps.capabilities()
-            }
+            // HighQuality disables AVC so Windows uses crisp ClearCodec + RemoteFX Progressive
+            // with the full 100 MB bitmap cache instead of lossy H.264/AVC444.
+            BandwidthMode::HighQuality => vec![
+                EgfxCapabilitySet::V10_7 {
+                    flags: CapabilitiesV107Flags::AVC_DISABLED,
+                },
+                EgfxCapabilitySet::V10_4 {
+                    flags: CapabilitiesV104Flags::AVC_DISABLED,
+                },
+                EgfxCapabilitySet::V8 {
+                    flags: CapabilitiesV8Flags::empty(),
+                },
+            ],
             // Balanced & LowBandwidth advertise single-stream H.264 AVC420 (V8.1) + V8 fallback,
             // halving mobile H.264 decode work & bitrate at high-DPI phone resolutions.
             BandwidthMode::Balanced | BandwidthMode::LowBandwidth => vec![
@@ -151,15 +160,54 @@ impl H264Decoder for AerH264Decoder {
 }
 
 fn create_h264_decoder(bandwidth_mode: BandwidthMode) -> Option<Box<dyn H264Decoder>> {
+    if matches!(bandwidth_mode, BandwidthMode::HighQuality) {
+        return None;
+    }
     match OpenH264Decoder::new() {
         Ok(inner) => Some(Box::new(AerH264Decoder {
             inner,
-            yuv420: matches!(bandwidth_mode, BandwidthMode::HighQuality),
+            yuv420: false,
         })),
         Err(err) => {
             warn!(error = %err, "failed to initialize bundled OpenH264 decoder");
             None
         }
+    }
+}
+
+/// Threshold below which a private-IP peer is treated as a local LAN connection.
+const LAN_RTT_THRESHOLD: Duration = Duration::from_millis(18);
+
+fn is_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6.to_ipv4_mapped().is_some_and(|v4| {
+                    v4.is_private() || v4.is_loopback() || v4.is_link_local()
+                })
+        }
+    }
+}
+
+/// Auto-upgrades `Balanced` to crisp `HighQuality` (ClearCodec + RemoteFX) on local LAN,
+/// while keeping single-stream AVC420 on WAN/VPN links.
+fn resolve_effective_bandwidth_mode(
+    requested: BandwidthMode,
+    peer_ip: Option<IpAddr>,
+    connect_rtt: Duration,
+) -> BandwidthMode {
+    match requested {
+        BandwidthMode::Balanced => {
+            if peer_ip.is_some_and(is_lan_ip) && connect_rtt <= LAN_RTT_THRESHOLD {
+                BandwidthMode::HighQuality
+            } else {
+                BandwidthMode::Balanced
+            }
+        }
+        other => other,
     }
 }
 
@@ -182,6 +230,7 @@ pub struct ConnectedSession {
     pub connection_result: ConnectionResult,
     pub cert_info: CertInfo,
     pub rdpsnd_core: Option<Arc<Mutex<AerRdpsndCore>>>,
+    pub connect_rtt: Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -357,7 +406,18 @@ pub async fn connect_and_activate(
 
     loop {
         let addr_str = format!("{}:{}", config.host, config.port);
+        let tcp_started = Instant::now();
         let tcp_stream = TcpStream::connect(&addr_str).await?;
+        let connect_rtt = tcp_started.elapsed();
+        let peer_ip = tcp_stream.peer_addr().ok().map(|addr| addr.ip());
+        let effective_bandwidth_mode =
+            resolve_effective_bandwidth_mode(config.bandwidth_mode, peer_ip, connect_rtt);
+        info!(
+            requested = ?config.bandwidth_mode,
+            effective = ?effective_bandwidth_mode,
+            rtt_ms = connect_rtt.as_secs_f64() * 1000.0,
+            "resolved session bandwidth mode"
+        );
         if let Err(err) = tcp_stream.set_nodelay(true) {
             warn!(error = %err, "failed to enable TCP_NODELAY");
         }
@@ -369,10 +429,12 @@ pub async fn connect_and_activate(
         }
         let client_addr = tcp_stream.local_addr()?;
 
-        let connector_cfg = build_connector_config(config, &current_creds, attempt_sec);
+        let mut effective_config = config.clone();
+        effective_config.bandwidth_mode = effective_bandwidth_mode;
+        let connector_cfg = build_connector_config(&effective_config, &current_creds, attempt_sec);
         let rdpdr_client_name = connector_cfg.client_name.clone();
         let mut connector = ClientConnector::new(connector_cfg, client_addr);
-        let drdynvc = build_session_drdynvc(config.bandwidth_mode);
+        let drdynvc = build_session_drdynvc(effective_bandwidth_mode);
         let mut rdpsnd_core_handle = None;
         if matches!(config.audio_mode, AudioMode::Local) {
             let (svc, drdynvc, core) = AerRdpsndProcessor::attach_to_drdynvc(
@@ -524,6 +586,7 @@ pub async fn connect_and_activate(
                     connection_result,
                     cert_info,
                     rdpsnd_core: rdpsnd_core_handle,
+                    connect_rtt,
                 });
             }
             Err(err) => {
@@ -637,8 +700,15 @@ mod tests {
         }
         .capabilities();
         assert!(
-            hq_caps.iter().any(|c| matches!(c, EgfxCapabilitySet::V10_7 { .. })),
-            "HighQuality must advertise V10_7 AVC444 capability"
+            hq_caps.iter().any(|c| matches!(
+                c,
+                EgfxCapabilitySet::V10_7 { flags } if flags.contains(CapabilitiesV107Flags::AVC_DISABLED)
+            )),
+            "HighQuality must advertise V10_7 with AVC_DISABLED for crisp ClearCodec/RFX"
+        );
+        assert!(
+            create_h264_decoder(BandwidthMode::HighQuality).is_none(),
+            "HighQuality should skip H.264 decoder allocation when AVC is disabled"
         );
 
         let bal_caps = AerEgfxHandler {
@@ -649,6 +719,43 @@ mod tests {
             bal_caps.iter().any(|c| matches!(c, EgfxCapabilitySet::V8_1 { .. }))
                 && !bal_caps.iter().any(|c| matches!(c, EgfxCapabilitySet::V10_7 { .. })),
             "Balanced must advertise single-stream AVC420 V8_1 capability"
+        );
+
+        assert_eq!(
+            resolve_effective_bandwidth_mode(
+                BandwidthMode::Balanced,
+                Some("10.0.0.142".parse().unwrap()),
+                Duration::from_millis(3),
+            ),
+            BandwidthMode::HighQuality,
+            "Balanced on low-RTT LAN must auto-upgrade to HighQuality"
+        );
+        assert_eq!(
+            resolve_effective_bandwidth_mode(
+                BandwidthMode::Balanced,
+                Some("10.99.88.7".parse().unwrap()),
+                Duration::from_millis(35),
+            ),
+            BandwidthMode::Balanced,
+            "Balanced over high-RTT VPN must stay Balanced (AVC420)"
+        );
+        assert_eq!(
+            resolve_effective_bandwidth_mode(
+                BandwidthMode::Balanced,
+                Some("116.62.159.155".parse().unwrap()),
+                Duration::from_millis(5),
+            ),
+            BandwidthMode::Balanced,
+            "Balanced on public IP must stay Balanced (AVC420)"
+        );
+        assert_eq!(
+            resolve_effective_bandwidth_mode(
+                BandwidthMode::LowBandwidth,
+                Some("10.0.0.142".parse().unwrap()),
+                Duration::from_millis(2),
+            ),
+            BandwidthMode::LowBandwidth,
+            "Explicit LowBandwidth must not auto-upgrade on LAN"
         );
 
         let cfg_low = build_connector_config(

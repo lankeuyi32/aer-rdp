@@ -388,8 +388,8 @@ class _ProfileFormDialogState extends State<ProfileFormDialog> {
   static String _zhFpsChip(int fps) => fps == -1 ? '自定义帧率' : '$fps FPS';
 
   static String _zhBandwidth(BandwidthMode b) => switch (b) {
-        BandwidthMode.balanced => '均衡流畅',
-        BandwidthMode.highQuality => '原画高码率',
+        BandwidthMode.balanced => '自动均衡（局域网原画）',
+        BandwidthMode.highQuality => '原画清晰（无损优先）',
         BandwidthMode.lowBandwidth => '省流极速',
         BandwidthMode.custom => '自定义带宽',
       };
