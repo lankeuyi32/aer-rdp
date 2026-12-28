@@ -534,6 +534,8 @@ pub fn create_session(
     initial_creds: Option<FfiCredentials>,
 ) -> anyhow::Result<FfiSessionHandle> {
     let _guard = runtime().enter();
+    #[cfg(target_os = "android")]
+    crate::android_h264::ensure_registered();
     let (handle, event_rx) = connect(config.to_core_config(), initial_creds.map(Into::into))?;
     if let Ok(mut jb) = handle.audio_buffer().lock() {
         // Real Windows 10/11 RDPSND/DVC streams batch 45-100ms WASAPI blocks alongside H.264 frames.
@@ -626,6 +628,18 @@ impl FfiSessionHandle {
         }
         self.inner
             .set_audio_volume(volume)
+            .map_err(anyhow::Error::from)
+    }
+
+    #[frb(sync)]
+    pub fn resize_display(
+        &self,
+        width: u16,
+        height: u16,
+        scale_factor: u32,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .resize_display(width, height, scale_factor)
             .map_err(anyhow::Error::from)
     }
 

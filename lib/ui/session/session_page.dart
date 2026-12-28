@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../models/connection_profile.dart';
 import '../../models/session_models.dart';
 import '../../models/shortcut_config.dart';
+import '../../services/android_native_audio_service.dart';
 import '../../services/android_session_service.dart';
 import '../../services/android_video_texture_service.dart';
 import '../../services/audio_sink_controller.dart';
@@ -22,6 +23,7 @@ import 'auth_prompt_dialog.dart';
 import 'cert_trust_dialog.dart';
 import 'perf_hud.dart';
 import 'session_canvas.dart';
+import 'session_resolution.dart';
 import 'special_key_bar.dart';
 import 'viewport_controller.dart';
 
@@ -115,10 +117,31 @@ class _SessionPageState extends State<SessionPage>
   bool _disconnecting = false;
   bool _keepAliveStarted = false;
 
+  bool _usingNativeAudio = false;
+  int _audioStartGeneration = 0;
+  bool _appPaused = false;
+
+  Timer? _resizeDebounceTimer;
+  Size? _lastViewPhysicalSize;
+  double? _lastViewDevicePixelRatio;
+  int? _lastRequestedRemoteWidth;
+  int? _lastRequestedRemoteHeight;
+
+  bool get _closing => _endedCalled || _disconnecting;
+
+  bool get _canUseNativeAudio =>
+      widget.controller is RustRdpSessionController &&
+      AndroidNativeAudioService.isSupported;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    final AppLifecycleState? initialLifecycle =
+        WidgetsBinding.instance.lifecycleState;
+    _appPaused = initialLifecycle == AppLifecycleState.paused ||
+        initialLifecycle == AppLifecycleState.hidden ||
+        initialLifecycle == AppLifecycleState.detached;
     ImeVisibilityService.setListener(_onNativeImeVisibilityChanged);
     unawaited(_setImmersiveMode(true));
     unawaited(_applyOrientationLock());
@@ -137,6 +160,9 @@ class _SessionPageState extends State<SessionPage>
       initialStretch: widget.profile.displayConfig.stretchToFill,
     );
     _audioSink = widget.audioSinkController ?? AudioSinkController();
+    if (_appPaused) {
+      unawaited(_audioSink.onAppPaused());
+    }
     _inputMode = widget.profile.inputConfig.defaultMode;
     _eventSub = widget.controller.events.listen(_onSessionEvent);
     widget.onAttached?.call();
@@ -145,6 +171,9 @@ class _SessionPageState extends State<SessionPage>
     if (initialWidth != null && initialHeight != null) {
       _requestVideoTexture(initialWidth, initialHeight);
     }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _captureInitialViewMetricsAndCheckResize();
+    });
     unawaited(_startKeepAliveIfVisible());
     if (widget.profile.audioConfig.mode != AudioMode.local) {
       unawaited(
@@ -162,14 +191,150 @@ class _SessionPageState extends State<SessionPage>
         ),
       );
       unawaited(
-        _audioSink.start(
-          session: widget.controller,
+        _startAudioStream(
           sampleRate: initAudio.sampleRate,
           channels: initAudio.channels,
           bitsPerSample: initAudio.bitsPerSample,
         ),
       );
     }
+  }
+
+  Future<void> _startAudioStream({
+    required int sampleRate,
+    required int channels,
+    required int bitsPerSample,
+  }) async {
+    final int gen = ++_audioStartGeneration;
+    if (_canUseNativeAudio) {
+      bool started = false;
+      try {
+        started = await AndroidNativeAudioService.start(
+          sampleRate: sampleRate,
+          channels: channels,
+          bitsPerSample: bitsPerSample,
+        );
+      } catch (_) {
+        started = false;
+      }
+      if (!mounted || _closing || gen != _audioStartGeneration) {
+        if (started) {
+          unawaited(AndroidNativeAudioService.stop());
+        }
+        return;
+      }
+      if (started) {
+        _usingNativeAudio = true;
+        if (_audioSink.isRunning) {
+          unawaited(_audioSink.stop());
+        }
+        if (_appPaused) {
+          unawaited(AndroidNativeAudioService.pause());
+        }
+        return;
+      }
+      _usingNativeAudio = false;
+    }
+    if (!mounted || _closing || gen != _audioStartGeneration) {
+      return;
+    }
+    await _audioSink.start(
+      session: widget.controller,
+      sampleRate: sampleRate,
+      channels: channels,
+      bitsPerSample: bitsPerSample,
+    );
+  }
+
+  Future<void> _stopAudioStream() async {
+    _audioStartGeneration++;
+    if (_usingNativeAudio) {
+      _usingNativeAudio = false;
+      await AndroidNativeAudioService.stop();
+    }
+    await _audioSink.stop();
+  }
+
+  void _clearMatchedRequestedSize(int width, int height) {
+    if (_lastRequestedRemoteWidth == width &&
+        _lastRequestedRemoteHeight == height) {
+      _lastRequestedRemoteWidth = null;
+      _lastRequestedRemoteHeight = null;
+    }
+  }
+
+  void _captureInitialViewMetricsAndCheckResize() {
+    if (!mounted || _closing) return;
+    final FlutterView? view = View.maybeOf(context) ?? _flutterView;
+    if (view == null) return;
+    _flutterView = view;
+    _lastViewPhysicalSize = view.physicalSize;
+    _lastViewDevicePixelRatio = view.devicePixelRatio;
+    if (_sessionState.phase == SessionPhase.active &&
+        widget.profile.displayConfig.mode == DisplayMode.matchDevice) {
+      final int dockRows =
+          (widget.shortcutLayout ?? ShortcutLayout.defaults()).dockRows;
+      final SessionResolution resolution = resolutionForView(
+        view,
+        widget.profile.displayConfig,
+        dockRows,
+      );
+      if ((resolution.width != _viewportController.remoteWidth ||
+              resolution.height != _viewportController.remoteHeight) &&
+          (resolution.width != _lastRequestedRemoteWidth ||
+              resolution.height != _lastRequestedRemoteHeight)) {
+        _scheduleDisplayResizeCheck();
+      }
+    }
+  }
+
+  void _scheduleDisplayResizeCheck() {
+    if (!mounted ||
+        _closing ||
+        _sessionState.phase != SessionPhase.active ||
+        widget.profile.displayConfig.mode != DisplayMode.matchDevice) {
+      return;
+    }
+    _resizeDebounceTimer?.cancel();
+    _resizeDebounceTimer = Timer(const Duration(milliseconds: 350), () {
+      _resizeDebounceTimer = null;
+      if (!mounted || _closing || _sessionState.phase != SessionPhase.active) {
+        return;
+      }
+      if (widget.profile.displayConfig.mode != DisplayMode.matchDevice) {
+        return;
+      }
+      final FlutterView? view = View.maybeOf(context) ?? _flutterView;
+      if (view == null) return;
+      final int dockRows =
+          (widget.shortcutLayout ?? ShortcutLayout.defaults()).dockRows;
+      final SessionResolution resolution = resolutionForView(
+        view,
+        widget.profile.displayConfig,
+        dockRows,
+      );
+      if (resolution.width == _viewportController.remoteWidth &&
+          resolution.height == _viewportController.remoteHeight) {
+        _lastRequestedRemoteWidth = null;
+        _lastRequestedRemoteHeight = null;
+        return;
+      }
+      if (resolution.width == _lastRequestedRemoteWidth &&
+          resolution.height == _lastRequestedRemoteHeight) {
+        return;
+      }
+      _lastRequestedRemoteWidth = resolution.width;
+      _lastRequestedRemoteHeight = resolution.height;
+      final int scaleFactor =
+          (widget.profile.displayConfig.scale * 100).round();
+      unawaited(
+        widget.controller.resizeDisplay(
+          width: resolution.width,
+          height: resolution.height,
+          scaleFactor: scaleFactor,
+        ),
+      );
+    });
   }
 
   Future<void> _setImmersiveMode(bool enabled) async {
@@ -272,10 +437,10 @@ class _SessionPageState extends State<SessionPage>
     if (initAudio != null &&
         initAudio != oldWidget.initialAudioFormat &&
         widget.profile.audioConfig.mode == AudioMode.local &&
-        !_audioSink.isRunning) {
+        !_audioSink.isRunning &&
+        !_usingNativeAudio) {
       unawaited(
-        _audioSink.start(
-          session: widget.controller,
+        _startAudioStream(
           sampleRate: initAudio.sampleRate,
           channels: initAudio.channels,
           bitsPerSample: initAudio.bitsPerSample,
@@ -303,6 +468,8 @@ class _SessionPageState extends State<SessionPage>
   @override
   void dispose() {
     _hudBannerTimer?.cancel();
+    _resizeDebounceTimer?.cancel();
+    _resizeDebounceTimer = null;
     ImeVisibilityService.setListener(null);
     WidgetsBinding.instance.removeObserver(this);
     if (!_endedCalled) _leaveSessionPresentation();
@@ -312,7 +479,7 @@ class _SessionPageState extends State<SessionPage>
     _frameRevision.dispose();
     _closeTextInput();
     unawaited(_releaseAllKeysAndModifiers());
-    unawaited(_audioSink.stop());
+    unawaited(_stopAudioStream());
     _focusNode.dispose();
     _viewportController.dispose();
     super.dispose();
@@ -365,13 +532,34 @@ class _SessionPageState extends State<SessionPage>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _flutterView = View.maybeOf(context);
+    final FlutterView? view = View.maybeOf(context);
+    _flutterView = view;
+    if (view != null &&
+        (_lastViewPhysicalSize == null || _lastViewDevicePixelRatio == null)) {
+      _lastViewPhysicalSize = view.physicalSize;
+      _lastViewDevicePixelRatio = view.devicePixelRatio;
+    }
   }
 
   @override
   void didChangeMetrics() {
     super.didChangeMetrics();
     if (!mounted) return;
+    final FlutterView? view = View.maybeOf(context);
+    if (view != null) {
+      _flutterView = view;
+      final Size physicalSize = view.physicalSize;
+      final double dpr = view.devicePixelRatio;
+      if (_lastViewPhysicalSize == null || _lastViewDevicePixelRatio == null) {
+        _lastViewPhysicalSize = physicalSize;
+        _lastViewDevicePixelRatio = dpr;
+      } else if (physicalSize != _lastViewPhysicalSize ||
+          dpr != _lastViewDevicePixelRatio) {
+        _lastViewPhysicalSize = physicalSize;
+        _lastViewDevicePixelRatio = dpr;
+        _scheduleDisplayResizeCheck();
+      }
+    }
     final double bottomInsetDp = _currentBottomInsetDp();
     final double prevInsetDp = _lastBottomInsetDp;
     _lastBottomInsetDp = bottomInsetDp;
@@ -411,7 +599,9 @@ class _SessionPageState extends State<SessionPage>
       }
       unawaited(_releaseAllKeysAndModifiers());
     } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
+      _appPaused = true;
       if (_keyboardVisible) {
         _syncKeyboardDismissed(restoreFocusAndImmersive: false);
       } else if (mounted) {
@@ -419,12 +609,19 @@ class _SessionPageState extends State<SessionPage>
       }
       unawaited(_releaseAllKeysAndModifiers());
       unawaited(_audioSink.onAppPaused());
+      if (_usingNativeAudio) {
+        unawaited(AndroidNativeAudioService.pause());
+      }
     } else if (state == AppLifecycleState.resumed) {
+      _appPaused = false;
       unawaited(_setImmersiveMode(true));
       unawaited(
         _applyPreferredFrameRate(widget.profile.displayConfig.targetFps),
       );
       unawaited(_audioSink.onAppResumed());
+      if (_usingNativeAudio) {
+        unawaited(AndroidNativeAudioService.resume());
+      }
       if (_sessionState.phase == SessionPhase.active && !_endedCalled) {
         _frameRevision.value++;
         unawaited(_startKeepAliveIfVisible());
@@ -435,11 +632,13 @@ class _SessionPageState extends State<SessionPage>
   void _finishSession({String reason = '', bool clean = true}) {
     if (_endedCalled) return;
     _endedCalled = true;
+    _resizeDebounceTimer?.cancel();
+    _resizeDebounceTimer = null;
     if (mounted && _videoTextureId != null) setState(_disposeVideoTexture);
     _leaveSessionPresentation();
     _closeTextInput();
     unawaited(_releaseAllKeysAndModifiers());
-    unawaited(_audioSink.stop());
+    unawaited(_stopAudioStream());
     if (mounted) {
       if (widget.onDisconnected != null) {
         widget.onDisconnected!(reason, clean);
@@ -451,7 +650,7 @@ class _SessionPageState extends State<SessionPage>
   }
 
   void _onSessionEvent(RdpSessionEvent event) {
-    if (!mounted || _endedCalled) return;
+    if (!mounted || _closing) return;
     switch (event) {
       case SessionStateChangedEvent(:final state):
         setState(() {
@@ -469,9 +668,11 @@ class _SessionPageState extends State<SessionPage>
             }
           case SessionPhase.active:
             _viewportController.setRemoteSize(state.width, state.height);
+            _clearMatchedRequestedSize(state.width, state.height);
             _requestVideoTexture(state.width, state.height);
             _frameRevision.value++;
             unawaited(_startKeepAliveIfVisible());
+            _captureInitialViewMetricsAndCheckResize();
           case SessionPhase.disconnected:
             _finishSession(
               reason: state.disconnectReason,
@@ -487,6 +688,13 @@ class _SessionPageState extends State<SessionPage>
           :final width,
           :final height,
         ):
+        if (width > 0 &&
+            height > 0 &&
+            (width != _viewportController.remoteWidth ||
+                height != _viewportController.remoteHeight)) {
+          _viewportController.setRemoteSize(width, height);
+          _clearMatchedRequestedSize(width, height);
+        }
         _requestVideoTexture(width, height);
         if (dirtyW > 0 && dirtyH > 0) _frameRevision.value++;
       case CursorUpdatedEvent(:final cursor):
@@ -505,8 +713,7 @@ class _SessionPageState extends State<SessionPage>
         );
         if (widget.profile.audioConfig.mode == AudioMode.local) {
           unawaited(
-            _audioSink.start(
-              session: widget.controller,
+            _startAudioStream(
               sampleRate: sampleRate,
               channels: channels,
               bitsPerSample: bitsPerSample,
@@ -654,12 +861,14 @@ class _SessionPageState extends State<SessionPage>
     if (_endedCalled || _disconnecting) return;
     _lastBackPressAt = null;
     _disconnecting = true;
+    _resizeDebounceTimer?.cancel();
+    _resizeDebounceTimer = null;
     if (_videoTextureId != null) setState(_disposeVideoTexture);
     widget.onDisconnectRequested?.call();
     unawaited(_stopKeepAlive());
     _closeTextInput();
     await _releaseAllKeysAndModifiers();
-    await _audioSink.stop();
+    await _stopAudioStream();
     await widget.controller.disconnect();
     _finishSession();
   }

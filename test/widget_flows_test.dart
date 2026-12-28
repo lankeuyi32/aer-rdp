@@ -20,6 +20,7 @@ import 'package:aer_rdp/ui/connections/profile_form_dialog.dart';
 import 'package:aer_rdp/ui/session/command_bar_pill.dart';
 import 'package:aer_rdp/ui/session/session_canvas.dart';
 import 'package:aer_rdp/ui/session/session_page.dart';
+import 'package:aer_rdp/ui/session/session_resolution.dart';
 import 'package:aer_rdp/ui/session/special_key_bar.dart';
 import 'package:aer_rdp/ui/session/viewport_controller.dart';
 import 'package:flutter/foundation.dart' show debugDefaultTargetPlatformOverride;
@@ -1394,6 +1395,125 @@ void main() {
     expect(backController.disconnectCalls, 1);
     expect(backEnded.value, isTrue);
   });
+
+  testWidgets(
+      'SessionPage debounces dynamic display resize on physical size changes and ignores IME insets or custom mode',
+      (WidgetTester tester) async {
+    tester.view.devicePixelRatio = 2.0;
+    tester.view.physicalSize = const Size(1200, 2000);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetViewInsets);
+
+    final int dockRows = ShortcutLayout.defaults().dockRows;
+    const DisplayConfig matchConfig = DisplayConfig(
+      mode: DisplayMode.matchDevice,
+      scale: 1.25,
+    );
+    final SessionResolution initialRes = resolutionForView(
+      tester.view,
+      matchConfig,
+      dockRows,
+    );
+
+    final controller = _DelayedAudioSessionController();
+    addTearDown(controller.dispose);
+    const profile = ConnectionProfile(
+      id: 'dyn-resize',
+      name: 'ResizeHost',
+      host: '127.0.0.1',
+      displayConfig: matchConfig,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SessionPage(
+          key: ValueKey<RdpSessionController>(controller),
+          profile: profile,
+          controller: controller,
+          certTrustStore: CertTrustStore.inMemory(),
+          initialWidth: initialRes.width,
+          initialHeight: initialRes.height,
+          onEnded: () {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(controller.resizeCalls, isEmpty);
+
+    // Soft-keyboard inset changes must NEVER trigger a remote resize.
+    tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+    await tester.pump(const Duration(milliseconds: 400));
+    tester.view.resetViewInsets();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(controller.resizeCalls, isEmpty);
+
+    // Rotating/resizing the physical view debounces intermediate values into a single resizeDisplay call.
+    tester.view.physicalSize = const Size(1800, 1100);
+    await tester.pump(const Duration(milliseconds: 150));
+    tester.view.physicalSize = const Size(2000, 1200);
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(controller.resizeCalls, isEmpty);
+
+    await tester.pump(const Duration(milliseconds: 200));
+    final SessionResolution expectedLandscape = resolutionForView(
+      tester.view,
+      matchConfig,
+      dockRows,
+    );
+    expect(controller.resizeCalls, hasLength(1));
+    expect(controller.resizeCalls.single.width, expectedLandscape.width);
+    expect(controller.resizeCalls.single.height, expectedLandscape.height);
+    expect(controller.resizeCalls.single.scaleFactor, 125);
+
+    // Once server confirms the new size, rotating back to portrait requests the original size again.
+    controller.emit(
+      SessionStateChangedEvent(
+        SessionState.active(
+          width: expectedLandscape.width,
+          height: expectedLandscape.height,
+        ),
+      ),
+    );
+    await tester.pump();
+    tester.view.physicalSize = const Size(1200, 2000);
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(controller.resizeCalls, hasLength(2));
+    expect(controller.resizeCalls.last.width, initialRes.width);
+    expect(controller.resizeCalls.last.height, initialRes.height);
+
+    // Custom display mode ignores physical view resizes.
+    final customController = _DelayedAudioSessionController();
+    addTearDown(customController.dispose);
+    const customProfile = ConnectionProfile(
+      id: 'custom-resize',
+      name: 'CustomHost',
+      host: '127.0.0.1',
+      displayConfig: DisplayConfig(
+        mode: DisplayMode.custom,
+        width: 1280,
+        height: 720,
+      ),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SessionPage(
+          key: ValueKey<RdpSessionController>(customController),
+          profile: customProfile,
+          controller: customController,
+          certTrustStore: CertTrustStore.inMemory(),
+          initialWidth: 1280,
+          initialHeight: 720,
+          onEnded: () {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    tester.view.physicalSize = const Size(2200, 1080);
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(customController.resizeCalls, isEmpty);
+  });
 }
 
 class _SlowNullCredentialVault extends CredentialVault {
@@ -1424,6 +1544,8 @@ class _DelayedAudioSessionController implements RdpSessionController {
   final SessionEventBroadcaster _broadcaster = SessionEventBroadcaster();
   int readAudioCalls = 0;
   int disconnectCalls = 0;
+  final List<({int width, int height, int scaleFactor})> resizeCalls =
+      <({int width, int height, int scaleFactor})>[];
   FramePatch? Function(bool forceFull)? onTakeFramePatch;
 
   @override
@@ -1473,6 +1595,15 @@ class _DelayedAudioSessionController implements RdpSessionController {
 
   @override
   Future<void> setAudioVolume(double volume) async {}
+
+  @override
+  Future<void> resizeDisplay({
+    required int width,
+    required int height,
+    required int scaleFactor,
+  }) async {
+    resizeCalls.add((width: width, height: height, scaleFactor: scaleFactor));
+  }
 
   @override
   Future<void> submitCertDecision(CertTrustDecision decision) async {}

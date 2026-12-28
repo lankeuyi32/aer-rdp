@@ -11,9 +11,6 @@ use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_echo::client::EchoClient;
 use ironrdp_egfx::client::{BitmapUpdate, GraphicsPipelineClient, GraphicsPipelineHandler};
-use ironrdp_egfx::decode::{
-    DecodedFrame, DecoderResult, H264Decoder, OpenH264Decoder, Yuv420Frame,
-};
 use ironrdp_egfx::pdu::{
     CapabilitiesV8Flags, CapabilitiesV81Flags, CapabilitySet as EgfxCapabilitySet, Codec1Type,
 };
@@ -33,6 +30,10 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::audio::AudioJitterBuffer;
+use crate::h264::{
+    DecodedFrame, DecoderResult, H264Decoder, OpenH264Decoder, Yuv420Frame,
+    create_platform_h264_decoder,
+};
 use crate::rdpsnd::{AerRdpsndCore, AerRdpsndProcessor};
 use crate::tls;
 use crate::types::{
@@ -112,13 +113,13 @@ impl GraphicsPipelineHandler for AerEgfxHandler {
     }
 }
 
-/// Wraps OpenH264 to time decodes and to choose the color conversion path.
+/// Wraps an H.264 decoder to time decodes and choose the color conversion path.
 ///
 /// When a decoder reports YUV 4:2:0 support, `ironrdp-egfx` converts every AVC420 picture to
 /// RGBA one pixel at a time in scalar code. Only AVC444 needs those planes, so AVC420-only
-/// modes report no support and get OpenH264's SIMD conversion instead.
+/// modes report no support and get the decoder's fast RGBA conversion instead.
 struct AerH264Decoder {
-    inner: OpenH264Decoder,
+    inner: Box<dyn H264Decoder>,
     yuv420: bool,
 }
 
@@ -138,7 +139,7 @@ impl H264Decoder for AerH264Decoder {
     }
 
     fn supports_yuv420(&self) -> bool {
-        self.yuv420
+        self.yuv420 && self.inner.supports_yuv420()
     }
 
     fn wait_until_ready(&mut self) -> bool {
@@ -151,10 +152,14 @@ impl H264Decoder for AerH264Decoder {
 }
 
 fn create_h264_decoder(bandwidth_mode: BandwidthMode) -> Option<Box<dyn H264Decoder>> {
+    let yuv420 = matches!(bandwidth_mode, BandwidthMode::HighQuality);
+    if let Some(inner) = create_platform_h264_decoder(bandwidth_mode) {
+        return Some(Box::new(AerH264Decoder { inner, yuv420 }));
+    }
     match OpenH264Decoder::new() {
         Ok(inner) => Some(Box::new(AerH264Decoder {
-            inner,
-            yuv420: matches!(bandwidth_mode, BandwidthMode::HighQuality),
+            inner: Box::new(inner),
+            yuv420,
         })),
         Err(err) => {
             warn!(error = %err, "failed to initialize bundled OpenH264 decoder");

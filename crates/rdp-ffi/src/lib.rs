@@ -1,4 +1,8 @@
 #[cfg(target_os = "android")]
+mod android_audio;
+#[cfg(target_os = "android")]
+mod android_h264;
+#[cfg(target_os = "android")]
 mod android_surface;
 pub mod api;
 #[cfg(not(frb_expand))]

@@ -37,12 +37,16 @@ import UIKit
     let sink = audioSink ?? AudioEngineSink()
     audioSink = sink
 
+    let messenger = registrar.messenger()
+    let audioTaskQueue = messenger.makeBackgroundTaskQueue?()
     let channel = FlutterMethodChannel(
       name: audioChannelName,
-      binaryMessenger: registrar.messenger()
+      binaryMessenger: messenger,
+      codec: FlutterStandardMethodCodec.sharedInstance(),
+      taskQueue: audioTaskQueue
     )
-    channel.setMethodCallHandler { [weak self] call, result in
-      guard let self = self, let activeSink = self.audioSink else {
+    channel.setMethodCallHandler { [weak sink] call, result in
+      guard let activeSink = sink else {
         result(FlutterMethodNotImplemented)
         return
       }

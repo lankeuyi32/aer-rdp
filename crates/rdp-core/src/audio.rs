@@ -87,6 +87,7 @@ pub struct AudioJitterBuffer {
     prebuffering: bool,
     muted: bool,
     user_volume: f32,
+    duck_gain: f32,
     server_volume_left: u16,
     server_volume_right: u16,
     drops: u64,
@@ -110,6 +111,7 @@ impl AudioJitterBuffer {
             prebuffering: true,
             muted: false,
             user_volume: 1.0,
+            duck_gain: 1.0,
             server_volume_left: u16::MAX,
             server_volume_right: u16::MAX,
             drops: 0,
@@ -178,6 +180,18 @@ impl AudioJitterBuffer {
 
     pub fn user_volume(&self) -> f32 {
         self.user_volume
+    }
+
+    pub fn set_duck_gain(&mut self, gain: f32) {
+        self.duck_gain = if gain.is_nan() {
+            1.0
+        } else {
+            gain.clamp(0.0, 1.0)
+        };
+    }
+
+    pub fn duck_gain(&self) -> f32 {
+        self.duck_gain
     }
 
     pub fn set_server_volume(&mut self, left: u16, right: u16) {
@@ -379,8 +393,15 @@ impl AudioJitterBuffer {
         let read_frames = req_frames.min(avail_frames);
         let read_bytes = read_frames * frame_bytes;
 
-        for byte in out_slice[..read_bytes].iter_mut() {
-            *byte = self.pcm_fifo.pop_front().unwrap_or(0);
+        if read_bytes > 0 {
+            let (head, tail) = self.pcm_fifo.as_slices();
+            let first = read_bytes.min(head.len());
+            out_slice[..first].copy_from_slice(&head[..first]);
+            if first < read_bytes {
+                let second = read_bytes - first;
+                out_slice[first..read_bytes].copy_from_slice(&tail[..second]);
+            }
+            self.pcm_fifo.drain(..read_bytes);
         }
         if read_bytes < req_bytes {
             out_slice[read_bytes..].fill(0);
@@ -413,14 +434,15 @@ impl AudioJitterBuffer {
     }
 
     fn apply_gain(&self, pcm: &mut [u8]) {
-        if self.muted || self.user_volume <= 0.0 {
+        if self.muted || self.user_volume <= 0.0 || self.duck_gain <= 0.0 {
             pcm.fill(0);
             return;
         }
+        let base_gain = self.user_volume * self.duck_gain;
         let srv_l = f32::from(self.server_volume_left) / f32::from(u16::MAX);
         let srv_r = f32::from(self.server_volume_right) / f32::from(u16::MAX);
-        let gain_l = (self.user_volume * srv_l).clamp(0.0, 1.0);
-        let gain_r = (self.user_volume * srv_r).clamp(0.0, 1.0);
+        let gain_l = (base_gain * srv_l).clamp(0.0, 1.0);
+        let gain_r = (base_gain * srv_r).clamp(0.0, 1.0);
         if (gain_l - 1.0).abs() < 1e-4 && (gain_r - 1.0).abs() < 1e-4 {
             return;
         }
@@ -791,5 +813,117 @@ mod tests {
             .map(|c| c.block_no)
             .collect();
         assert_eq!(flushed, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn read_pcm_frames_handles_vecdeque_wraparound_exact_bytes() {
+        let notify = Arc::new(Notify::new());
+        let mut buf = AudioJitterBuffer::new(notify);
+        let block_frames = 960usize;
+        let block_bytes = block_frames * 4;
+
+        let make_block = |seed: u32| -> Vec<u8> {
+            let mut out = Vec::with_capacity(block_bytes);
+            for frame in 0..block_frames {
+                let sample_l = ((seed.wrapping_mul(131) + frame as u32) & 0x7FFF) as i16;
+                let sample_r = ((seed.wrapping_mul(257) + frame as u32 * 3) & 0x7FFF) as i16;
+                out.extend_from_slice(&sample_l.to_le_bytes());
+                out.extend_from_slice(&sample_r.to_le_bytes());
+            }
+            out
+        };
+
+        // Prime 60ms (3 blocks) so prebuffering finishes and stays within target depth.
+        let mut expected_fifo: VecDeque<u8> = VecDeque::new();
+        let mut seq = 0u32;
+        for _ in 0..3 {
+            let block = make_block(seq);
+            buf.push_pcm_block((seq * 20) as u16, seq as u8, &block);
+            expected_fifo.extend(&block);
+            seq += 1;
+        }
+
+        // Advance the ring buffer head/tail by pushing 20ms and draining 20ms until
+        // VecDeque internally wraps so both `head` and `tail` slices are non-empty.
+        let max_iters = (buf.pcm_fifo.capacity() / block_bytes) + 8;
+        let mut scratch = vec![0u8; block_bytes];
+        let mut wrapped = false;
+        for _ in 0..max_iters {
+            let block = make_block(seq);
+            buf.push_pcm_block((seq * 20) as u16, seq as u8, &block);
+            expected_fifo.extend(&block);
+            seq += 1;
+
+            let stats = buf.read_pcm_frames(&mut scratch, block_frames);
+            assert_eq!(stats.frames_read, block_frames);
+            let expected_chunk: Vec<u8> = expected_fifo.drain(..block_bytes).collect();
+            assert_eq!(scratch, expected_chunk);
+
+            let (head, tail) = buf.pcm_fifo.as_slices();
+            if !head.is_empty() && !tail.is_empty() {
+                wrapped = true;
+                break;
+            }
+        }
+        assert!(wrapped, "expected VecDeque to wrap across buffer boundary");
+
+        // Push one more 20ms block (total 80ms <= 150ms) and read all queued bytes
+        // in one call crossing the `head` -> `tail` wrap boundary.
+        let extra = make_block(seq);
+        buf.push_pcm_block((seq * 20) as u16, seq as u8, &extra);
+        expected_fifo.extend(&extra);
+
+        let (head, tail) = buf.pcm_fifo.as_slices();
+        assert!(!head.is_empty() && !tail.is_empty());
+        let total_bytes = head.len() + tail.len();
+        assert_eq!(total_bytes, expected_fifo.len());
+
+        let mut crossed = vec![0u8; total_bytes];
+        let stats = buf.read_pcm_frames(&mut crossed, total_bytes / 4);
+        assert_eq!(stats.frames_read, total_bytes / 4);
+        let expected_all: Vec<u8> = expected_fifo.drain(..).collect();
+        assert_eq!(crossed, expected_all);
+        assert_eq!(buf.queued_frames(), 0);
+    }
+
+    #[test]
+    fn set_duck_gain_scales_samples_without_altering_user_volume() {
+        let notify = Arc::new(Notify::new());
+        let mut buf = AudioJitterBuffer::new(notify);
+        assert!((buf.duck_gain() - 1.0).abs() < f32::EPSILON);
+        assert!((buf.user_volume() - 1.0).abs() < f32::EPSILON);
+
+        let block = pcm_20ms_48k_stereo(10_000);
+        for i in 0..6u8 {
+            buf.push_pcm_block(u16::from(i) * 20, i, &block);
+        }
+
+        // Duck to 0.2x without modifying user_volume.
+        buf.set_duck_gain(0.2);
+        assert!((buf.duck_gain() - 0.2).abs() < 1e-6);
+        assert!((buf.user_volume() - 1.0).abs() < f32::EPSILON);
+
+        let mut out = vec![0u8; 960 * 4];
+        let s1 = buf.read_pcm_frames(&mut out, 960);
+        assert_eq!(s1.frames_read, 960);
+        let sample_ducked = i16::from_le_bytes([out[0], out[1]]);
+        assert!((sample_ducked - 2_000).abs() <= 1, "got {sample_ducked}");
+
+        // Duck clamping: negative -> 0.0 (silences without altering user_volume).
+        buf.set_duck_gain(-0.5);
+        assert_eq!(buf.duck_gain(), 0.0);
+        assert!((buf.user_volume() - 1.0).abs() < f32::EPSILON);
+        let s2 = buf.read_pcm_frames(&mut out, 960);
+        assert_eq!(s2.frames_read, 960);
+        assert!(out.iter().all(|&b| b == 0));
+
+        // Duck clamping: >1.0 -> 1.0 (restores full volume).
+        buf.set_duck_gain(2.5);
+        assert_eq!(buf.duck_gain(), 1.0);
+        assert!((buf.user_volume() - 1.0).abs() < f32::EPSILON);
+        let s3 = buf.read_pcm_frames(&mut out, 960);
+        assert_eq!(s3.frames_read, 960);
+        let sample_full = i16::from_le_bytes([out[0], out[1]]);
+        assert_eq!(sample_full, 10_000);
     }
 }

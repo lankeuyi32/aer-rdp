@@ -23,9 +23,12 @@ private const val STAT_COUNT = 21
 
 class MainActivity : FlutterActivity() {
     private val audioChannelName = "dev.aer.rdp/audio"
+    private val nativeAudioChannelName = "dev.aer.rdp/native_audio"
     private val displayChannelName = "dev.aer.rdp/display"
     private val sessionKeepAliveChannelName = "dev.aer.rdp/session_keepalive"
     private var audioSink: AudioTrackSink? = null
+    private var nativeAudioHost: NativeAudioHost? = null
+    private var nativeAudioChannel: MethodChannel? = null
     private var immersiveModeEnabled = false
     private var sessionKeepAliveChannel: MethodChannel? = null
     private var videoTextureChannel: MethodChannel? = null
@@ -86,6 +89,89 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+
+        val nativeHost = nativeAudioHost ?: NativeAudioHost(
+            context = applicationContext,
+            onStart = { sampleRate, channels, bitsPerSample ->
+                if (!videoLibraryLoaded) {
+                    false
+                } else {
+                    try {
+                        nativeStartAudio(sampleRate, channels, bitsPerSample)
+                    } catch (error: UnsatisfiedLinkError) {
+                        Log.w("AerRdp", "Native audio start unavailable", error)
+                        false
+                    }
+                }
+            },
+            onPause = {
+                if (videoLibraryLoaded) {
+                    try {
+                        nativePauseAudio()
+                    } catch (error: UnsatisfiedLinkError) {
+                        Log.w("AerRdp", "Native audio pause unavailable", error)
+                    }
+                }
+            },
+            onResume = {
+                if (videoLibraryLoaded) {
+                    try {
+                        nativeResumeAudio()
+                    } catch (error: UnsatisfiedLinkError) {
+                        Log.w("AerRdp", "Native audio resume unavailable", error)
+                    }
+                }
+            },
+            onDuckGain = { gain ->
+                if (videoLibraryLoaded) {
+                    try {
+                        nativeSetAudioDuckGain(gain)
+                    } catch (error: UnsatisfiedLinkError) {
+                        Log.w("AerRdp", "Native audio duck gain unavailable", error)
+                    }
+                }
+            },
+            onStop = {
+                if (videoLibraryLoaded) {
+                    try {
+                        nativeStopAudio()
+                    } catch (error: UnsatisfiedLinkError) {
+                        Log.w("AerRdp", "Native audio stop unavailable", error)
+                    }
+                }
+            },
+        ).also { nativeAudioHost = it }
+
+        nativeAudioChannel = MethodChannel(
+            messenger,
+            nativeAudioChannelName,
+            StandardMethodCodec.INSTANCE,
+            audioTaskQueue,
+        ).apply {
+            setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "start" -> {
+                        val sampleRate = call.argument<Int>("sampleRate") ?: 48000
+                        val channels = call.argument<Int>("channels") ?: 2
+                        val bitsPerSample = call.argument<Int>("bitsPerSample") ?: 16
+                        result.success(nativeHost.start(sampleRate, channels, bitsPerSample))
+                    }
+                    "pause" -> {
+                        nativeHost.pause()
+                        result.success(null)
+                    }
+                    "resume" -> {
+                        nativeHost.resume()
+                        result.success(null)
+                    }
+                    "stop" -> {
+                        nativeHost.stop()
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        }
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, displayChannelName)
             .setMethodCallHandler { call, result ->
@@ -216,6 +302,9 @@ class MainActivity : FlutterActivity() {
         imeChannel?.setMethodCallHandler(null)
         imeChannel = null
         lastImeVisible = null
+        nativeAudioChannel?.setMethodCallHandler(null)
+        nativeAudioChannel = null
+        nativeAudioHost?.stop()
         videoTextureChannel?.setMethodCallHandler(null)
         videoTextureChannel = null
         disposeVideoTexture()
@@ -245,6 +334,12 @@ class MainActivity : FlutterActivity() {
 
     private external fun nativeAttachSurface(surface: Surface, width: Int, height: Int): Boolean
     private external fun nativeDetachSurface()
+
+    private external fun nativeStartAudio(sampleRate: Int, channels: Int, bitsPerSample: Int): Boolean
+    private external fun nativePauseAudio()
+    private external fun nativeResumeAudio()
+    private external fun nativeSetAudioDuckGain(gain: Float)
+    private external fun nativeStopAudio()
 
     private fun loadVideoLibrary(): Boolean {
         return try {
@@ -369,12 +464,14 @@ class MainActivity : FlutterActivity() {
 
     override fun onPause() {
         audioSink?.onActivityPause()
+        nativeAudioHost?.onActivityPause()
         super.onPause()
     }
 
     override fun onResume() {
         super.onResume()
         audioSink?.onActivityResume()
+        nativeAudioHost?.onActivityResume()
     }
 
     override fun onPostResume() {
@@ -384,6 +481,8 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         disposeVideoTexture()
+        nativeAudioHost?.stop()
+        nativeAudioHost = null
         audioSink?.close()
         audioSink = null
         super.onDestroy()

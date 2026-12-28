@@ -7,7 +7,8 @@ use std::time::Instant;
 
 use rdp_core::stats::{record_frame_dropped, record_frame_presented, session_stat};
 use rdp_core::{
-    FramePresentSink, active_session_id, latest_published_frame, set_global_frame_present_sink,
+    DirtyRect, FramePresentSink, active_session_id, latest_published_frame,
+    set_global_frame_present_sink,
 };
 
 const WINDOW_FORMAT_RGBA_8888: i32 = 1;
@@ -162,11 +163,154 @@ unsafe fn copy_rgba_rows(
     true
 }
 
+#[derive(Default)]
+struct DirtyAccum {
+    full: bool,
+    rects: Vec<DirtyRect>,
+}
+
+impl DirtyAccum {
+    const MAX_RECTS: usize = 32;
+
+    fn full() -> Self {
+        Self {
+            full: true,
+            rects: Vec::new(),
+        }
+    }
+
+    fn mark_full(&mut self) {
+        self.full = true;
+        self.rects.clear();
+    }
+
+    fn clear(&mut self) {
+        self.full = false;
+        self.rects.clear();
+    }
+
+    fn add_rect(&mut self, mut rect: DirtyRect) {
+        if self.full || rect.w == 0 || rect.h == 0 {
+            return;
+        }
+        let mut index = 0;
+        while index < self.rects.len() {
+            let other = self.rects[index];
+            let union = rect.union(other);
+            let union_area = u64::from(union.w) * u64::from(union.h);
+            let sum_area = u64::from(rect.w) * u64::from(rect.h)
+                + u64::from(other.w) * u64::from(other.h);
+            if union_area <= sum_area {
+                rect = union;
+                self.rects.swap_remove(index);
+                index = 0;
+            } else {
+                index += 1;
+            }
+        }
+        if self.rects.len() >= Self::MAX_RECTS {
+            self.mark_full();
+        } else {
+            self.rects.push(rect);
+        }
+    }
+
+    fn add_slice(&mut self, dirty: &[DirtyRect]) {
+        if self.full {
+            return;
+        }
+        if dirty.is_empty() {
+            self.mark_full();
+            return;
+        }
+        for &rect in dirty {
+            self.add_rect(rect);
+            if self.full {
+                return;
+            }
+        }
+    }
+}
+
 struct FrameSlot {
     width: u16,
     height: u16,
     generation: u64,
     rgba: Vec<u8>,
+}
+
+fn copy_dirty_into_slot(
+    slot: &mut FrameSlot,
+    slot_missed: &mut DirtyAccum,
+    width: u16,
+    height: u16,
+    rgba: &[u8],
+    dirty: &[DirtyRect],
+) {
+    let expected = usize::from(width) * usize::from(height) * 4;
+    let needs_full = slot_missed.full
+        || slot.width != width
+        || slot.height != height
+        || slot.rgba.len() != expected
+        || dirty.is_empty();
+
+    if needs_full {
+        if slot.rgba.len() == expected {
+            slot.rgba.copy_from_slice(&rgba[..expected]);
+        } else {
+            slot.rgba.clear();
+            slot.rgba.extend_from_slice(&rgba[..expected]);
+        }
+    } else {
+        slot_missed.add_slice(dirty);
+        let frame_area = u64::from(width) * u64::from(height);
+        let dirty_area: u64 = if slot_missed.full {
+            frame_area
+        } else {
+            slot_missed
+                .rects
+                .iter()
+                .map(|r| {
+                    if r.x >= width || r.y >= height {
+                        return 0;
+                    }
+                    let cw = r.w.min(width - r.x);
+                    let ch = r.h.min(height - r.y);
+                    u64::from(cw) * u64::from(ch)
+                })
+                .fold(0u64, u64::saturating_add)
+        };
+
+        if slot_missed.full || dirty_area.saturating_mul(5) >= frame_area.saturating_mul(4) {
+            slot.rgba.copy_from_slice(&rgba[..expected]);
+        } else {
+            let stride = usize::from(width) * 4;
+            for &rect in &slot_missed.rects {
+                if rect.x >= width || rect.y >= height || rect.w == 0 || rect.h == 0 {
+                    continue;
+                }
+                let cw = rect.w.min(width - rect.x);
+                let ch = rect.h.min(height - rect.y);
+                let x_bytes = usize::from(rect.x) * 4;
+                let row_bytes = usize::from(cw) * 4;
+                if rect.x == 0 && cw == width {
+                    let start = usize::from(rect.y) * stride;
+                    let end = start + usize::from(ch) * stride;
+                    slot.rgba[start..end].copy_from_slice(&rgba[start..end]);
+                } else {
+                    for row in 0..usize::from(ch) {
+                        let offset = (usize::from(rect.y) + row) * stride + x_bytes;
+                        slot.rgba[offset..offset + row_bytes]
+                            .copy_from_slice(&rgba[offset..offset + row_bytes]);
+                    }
+                }
+            }
+        }
+    }
+
+    slot.width = width;
+    slot.height = height;
+    slot_missed.clear();
 }
 
 #[derive(Default)]
@@ -180,7 +324,60 @@ struct PresentQueue {
     redraw_requested: bool,
     in_flight: Option<Arc<FrameSlot>>,
     last_presented: Option<Arc<FrameSlot>>,
-    recycle: Option<Vec<u8>>,
+    standby: Option<FrameSlot>,
+    staging_missed: DirtyAccum,
+    in_flight_missed: DirtyAccum,
+    last_presented_missed: DirtyAccum,
+    standby_missed: DirtyAccum,
+}
+
+impl PresentQueue {
+    fn reset_buffers_for_new_generation(&mut self, session_id: Option<u64>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.session_id = session_id;
+        self.staging_dirty = false;
+        self.redraw_requested = false;
+        self.staging = None;
+        self.last_presented = None;
+        self.standby = None;
+        self.staging_missed.mark_full();
+        self.in_flight_missed.mark_full();
+        self.last_presented_missed.mark_full();
+        self.standby_missed.mark_full();
+    }
+
+    fn take_writable_slot(&mut self) -> (FrameSlot, DirtyAccum) {
+        if let Some(arc) = self.staging.take() {
+            let missed = std::mem::take(&mut self.staging_missed);
+            if let Ok(slot) = Arc::try_unwrap(arc) {
+                return (slot, missed);
+            }
+        }
+        if let Some(slot) = self.standby.take() {
+            let missed = std::mem::take(&mut self.standby_missed);
+            return (slot, missed);
+        }
+        if let Some(arc) = self.last_presented.take() {
+            match Arc::try_unwrap(arc) {
+                Ok(slot) => {
+                    let missed = std::mem::take(&mut self.last_presented_missed);
+                    return (slot, missed);
+                }
+                Err(arc) => {
+                    self.last_presented = Some(arc);
+                }
+            }
+        }
+        (
+            FrameSlot {
+                width: 0,
+                height: 0,
+                generation: 0,
+                rgba: Vec::new(),
+            },
+            DirtyAccum::full(),
+        )
+    }
 }
 
 /// Lock ordering invariant: never acquire `window` while holding `queue`.
@@ -221,15 +418,23 @@ impl AndroidSurfaceSink {
                     };
                     q = guard;
                 }
-                let picked = if q.staging_dirty {
+                let (picked, missed) = if q.staging_dirty {
                     q.staging_dirty = false;
                     q.redraw_requested = false;
-                    q.staging.take()
+                    (q.staging.take(), std::mem::take(&mut q.staging_missed))
                 } else {
                     q.redraw_requested = false;
-                    q.last_presented.take()
+                    (
+                        q.last_presented.take(),
+                        std::mem::take(&mut q.last_presented_missed),
+                    )
                 };
                 q.in_flight = picked.clone();
+                if picked.is_some() {
+                    q.in_flight_missed = missed;
+                } else {
+                    q.in_flight_missed.clear();
+                }
                 picked
             };
 
@@ -254,28 +459,44 @@ impl AndroidSurfaceSink {
             }
 
             if let Ok(mut q) = self.queue.lock() {
-                if q.in_flight
+                let in_flight_missed = if q
+                    .in_flight
                     .as_ref()
                     .is_some_and(|cur| Arc::ptr_eq(cur, &frame))
                 {
                     q.in_flight = None;
-                }
+                    std::mem::take(&mut q.in_flight_missed)
+                } else {
+                    DirtyAccum::full()
+                };
                 if frame.generation == q.generation {
+                    let old_missed =
+                        std::mem::replace(&mut q.last_presented_missed, in_flight_missed);
                     if let Some(old) = q.last_presented.replace(frame)
                         && let Ok(old_slot) = Arc::try_unwrap(old)
                     {
-                        q.recycle = Some(old_slot.rgba);
+                        q.standby = Some(old_slot);
+                        q.standby_missed = old_missed;
                     }
                 } else if q.session_id.is_some()
+                    && q.standby.is_none()
                     && let Ok(slot) = Arc::try_unwrap(frame)
                 {
-                    q.recycle = Some(slot.rgba);
+                    q.standby = Some(slot);
+                    q.standby_missed.mark_full();
                 }
             }
         }
     }
 
-    fn enqueue_frame(&self, width: u16, height: u16, rgba: &[u8]) -> bool {
+    fn enqueue_frame(
+        &self,
+        session_id: u64,
+        width: u16,
+        height: u16,
+        rgba: &[u8],
+        dirty: &[DirtyRect],
+    ) -> bool {
         let Some(expected) = usize::from(width)
             .checked_mul(usize::from(height))
             .and_then(|px| px.checked_mul(4))
@@ -286,41 +507,53 @@ impl AndroidSurfaceSink {
             return false;
         }
 
-        let current_session = active_session_id();
         let Ok(mut q) = self.queue.lock() else {
             return false;
         };
         if !q.has_window || !q.worker_alive {
             return false;
         }
-        if q.session_id != current_session {
-            q.generation = q.generation.wrapping_add(1);
-            q.session_id = current_session;
-            q.staging_dirty = false;
-            q.redraw_requested = false;
-            q.last_presented = None;
+        if q.session_id != Some(session_id) {
+            q.reset_buffers_for_new_generation(Some(session_id));
         }
         if q.staging_dirty {
             record_frame_dropped();
         }
 
-        let mut buf = q
-            .staging
-            .take()
-            .and_then(|arc| Arc::try_unwrap(arc).ok())
-            .map(|slot| slot.rgba)
-            .or_else(|| q.recycle.take())
-            .unwrap_or_default();
-        buf.clear();
-        buf.extend_from_slice(&rgba[..expected]);
-
         let generation = q.generation;
-        q.staging = Some(Arc::new(FrameSlot {
-            width,
-            height,
-            generation,
-            rgba: buf,
-        }));
+        let (mut slot, mut slot_missed) = q.take_writable_slot();
+        if slot.generation != generation {
+            slot_missed.mark_full();
+        }
+        copy_dirty_into_slot(&mut slot, &mut slot_missed, width, height, rgba, dirty);
+        slot.generation = generation;
+
+        if let Some(in_flight) = q.in_flight.as_ref()
+            && in_flight.generation == generation
+        {
+            if in_flight.width != width || in_flight.height != height {
+                q.in_flight_missed.mark_full();
+            } else {
+                q.in_flight_missed.add_slice(dirty);
+            }
+        }
+        if let Some(last) = q.last_presented.as_ref() {
+            if last.width != width || last.height != height {
+                q.last_presented_missed.mark_full();
+            } else {
+                q.last_presented_missed.add_slice(dirty);
+            }
+        }
+        if let Some(standby) = q.standby.as_ref() {
+            if standby.width != width || standby.height != height {
+                q.standby_missed.mark_full();
+            } else {
+                q.standby_missed.add_slice(dirty);
+            }
+        }
+
+        q.staging = Some(Arc::new(slot));
+        q.staging_missed.clear();
         q.staging_dirty = true;
         self.wake.notify_one();
         true
@@ -328,7 +561,7 @@ impl AndroidSurfaceSink {
 
     /// Seeds a newly attached surface with a fallback snapshot only if the session is still
     /// active and no live frame has been queued or presented yet.
-    fn seed_snapshot_if_empty(&self, session_id: u64, width: u16, height: u16, rgba: Vec<u8>) {
+    fn seed_snapshot_if_empty(&self, session_id: u64, width: u16, height: u16, mut rgba: Vec<u8>) {
         let Some(expected) = usize::from(width)
             .checked_mul(usize::from(height))
             .and_then(|px| px.checked_mul(4))
@@ -355,6 +588,7 @@ impl AndroidSurfaceSink {
         {
             return;
         }
+        rgba.truncate(expected);
         let generation = q.generation;
         q.staging = Some(Arc::new(FrameSlot {
             width,
@@ -362,14 +596,25 @@ impl AndroidSurfaceSink {
             generation,
             rgba,
         }));
+        q.staging_missed.clear();
+        q.in_flight_missed.mark_full();
+        q.last_presented_missed.mark_full();
+        q.standby_missed.mark_full();
         q.staging_dirty = true;
         self.wake.notify_one();
     }
 }
 
 impl FramePresentSink for AndroidSurfaceSink {
-    fn present_rgba(&self, width: u16, height: u16, rgba: &[u8]) -> bool {
-        self.enqueue_frame(width, height, rgba)
+    fn present_rgba(
+        &self,
+        session_id: u64,
+        width: u16,
+        height: u16,
+        rgba: &[u8],
+        dirty: &[DirtyRect],
+    ) -> bool {
+        self.enqueue_frame(session_id, width, height, rgba, dirty)
     }
 
     fn retains_latest_frame(&self) -> bool {
@@ -397,13 +642,7 @@ impl FramePresentSink for AndroidSurfaceSink {
 
     fn clear_latest_frame(&self) {
         if let Ok(mut q) = self.queue.lock() {
-            q.generation = q.generation.wrapping_add(1);
-            q.session_id = None;
-            q.staging_dirty = false;
-            q.redraw_requested = false;
-            q.staging = None;
-            q.last_presented = None;
-            q.recycle = None;
+            q.reset_buffers_for_new_generation(None);
         }
     }
 }
@@ -459,12 +698,7 @@ pub unsafe extern "C" fn Java_dev_aer_rdp_MainActivity_nativeAttachSurface(
             return 0;
         }
         if current_session.is_none() || q.session_id != current_session {
-            q.generation = q.generation.wrapping_add(1);
-            q.session_id = current_session;
-            q.staging_dirty = false;
-            q.redraw_requested = false;
-            q.staging = None;
-            q.last_presented = None;
+            q.reset_buffers_for_new_generation(current_session);
         }
         q.has_window = true;
         let has_retained = q.staging_dirty
@@ -511,13 +745,7 @@ pub unsafe extern "C" fn Java_dev_aer_rdp_MainActivity_nativeDetachSurface(
     set_global_frame_present_sink(None);
     // 3. Invalidate any in-flight generation and release all queued RGBA buffers.
     if let Ok(mut q) = SURFACE_SINK.queue.lock() {
-        q.generation = q.generation.wrapping_add(1);
-        q.session_id = None;
-        q.staging_dirty = false;
-        q.redraw_requested = false;
-        q.staging = None;
-        q.last_presented = None;
-        q.recycle = None;
+        q.reset_buffers_for_new_generation(None);
     }
     // 4. Release the native window after any active `present_rgba` finishes.
     if let Ok(mut current) = SURFACE_SINK.window.lock() {
@@ -535,4 +763,145 @@ pub extern "C" fn Java_dev_aer_rdp_MainActivity_nativeReadStat(
     u32::try_from(id)
         .map(|id| i64::try_from(session_stat(id)).unwrap_or(i64::MAX))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dirty_accum_merges_overlapping_and_promotes_on_overflow() {
+        let mut accum = DirtyAccum::default();
+        accum.add_slice(&[
+            DirtyRect {
+                x: 0,
+                y: 0,
+                w: 4,
+                h: 4,
+            },
+            DirtyRect {
+                x: 2,
+                y: 0,
+                w: 4,
+                h: 4,
+            },
+            DirtyRect {
+                x: 1,
+                y: 1,
+                w: 0,
+                h: 4,
+            },
+        ]);
+        assert!(!accum.full);
+        assert_eq!(
+            accum.rects,
+            vec![DirtyRect {
+                x: 0,
+                y: 0,
+                w: 6,
+                h: 4,
+            }]
+        );
+
+        accum.clear();
+        for i in 0..=DirtyAccum::MAX_RECTS {
+            accum.add_rect(DirtyRect {
+                x: (i as u16) * 4,
+                y: (i as u16) * 4,
+                w: 1,
+                h: 1,
+            });
+        }
+        assert!(accum.full);
+        assert!(accum.rects.is_empty());
+
+        accum.clear();
+        accum.add_slice(&[]);
+        assert!(accum.full);
+    }
+
+    #[test]
+    fn copy_dirty_into_slot_copies_only_accumulated_and_new_damage() {
+        let w = 16u16;
+        let h = 16u16;
+        let mut slot = FrameSlot {
+            width: w,
+            height: h,
+            generation: 1,
+            rgba: [1u8, 2, 3, 4].repeat(usize::from(w) * usize::from(h)),
+        };
+        let mut missed = DirtyAccum::default();
+        missed.add_rect(DirtyRect {
+            x: 2,
+            y: 2,
+            w: 2,
+            h: 2,
+        });
+        let incoming = [9u8, 8, 7, 6].repeat(usize::from(w) * usize::from(h));
+        let dirty = [DirtyRect {
+            x: 10,
+            y: 10,
+            w: 2,
+            h: 2,
+        }];
+
+        copy_dirty_into_slot(&mut slot, &mut missed, w, h, &incoming, &dirty);
+        assert!(!missed.full && missed.rects.is_empty());
+
+        let px = |x: u16, y: u16| {
+            let idx = (usize::from(y) * usize::from(w) + usize::from(x)) * 4;
+            &slot.rgba[idx..idx + 4]
+        };
+        assert_eq!(px(2, 2), &[9, 8, 7, 6]);
+        assert_eq!(px(3, 3), &[9, 8, 7, 6]);
+        assert_eq!(px(10, 10), &[9, 8, 7, 6]);
+        assert_eq!(px(11, 11), &[9, 8, 7, 6]);
+        assert_eq!(px(0, 0), &[1, 2, 3, 4]);
+        assert_eq!(px(5, 5), &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn copy_dirty_into_slot_promotes_large_damage_and_resizes() {
+        let mut slot = FrameSlot {
+            width: 10,
+            height: 10,
+            generation: 1,
+            rgba: [1u8, 1, 1, 1].repeat(100),
+        };
+        let mut missed = DirtyAccum::default();
+        let incoming = [7u8, 7, 7, 7].repeat(100);
+        // 80% coverage promotes to full copy.
+        copy_dirty_into_slot(
+            &mut slot,
+            &mut missed,
+            10,
+            10,
+            &incoming,
+            &[DirtyRect {
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 10,
+            }],
+        );
+        assert_eq!(slot.rgba, incoming);
+
+        // Resize triggers reallocation + full copy.
+        let resized = [5u8, 4, 3, 2].repeat(6 * 4);
+        copy_dirty_into_slot(
+            &mut slot,
+            &mut missed,
+            6,
+            4,
+            &resized,
+            &[DirtyRect {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 1,
+            }],
+        );
+        assert_eq!((slot.width, slot.height), (6, 4));
+        assert_eq!(slot.rgba, resized);
+    }
 }

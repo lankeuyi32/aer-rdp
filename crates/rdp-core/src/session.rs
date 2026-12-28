@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use ironrdp_core::{Decode as _, ReadCursor};
+use ironrdp_displaycontrol::pdu::MonitorLayoutEntry;
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_egfx::client::GraphicsPipelineClient;
 use ironrdp_pdu::Action;
@@ -15,6 +16,7 @@ use tokio::sync::{Notify, mpsc};
 use tracing::{debug, trace, warn};
 
 use crate::audio::AudioJitterBuffer;
+use crate::audio_output::ActiveAudioBuffer;
 use crate::connector::{ConnectedSession, connect_and_activate, run_deactivation_reactivation};
 use crate::frame_present::{
     ActiveFramebuffer, get_global_frame_present_sink, retained_frame_for,
@@ -105,6 +107,21 @@ impl SessionHandle {
     pub fn set_audio_volume(&self, volume: f32) -> Result<(), CoreError> {
         self.cmd_tx
             .send(SessionCommand::SetAudioVolume(volume))
+            .map_err(|_| CoreError::ChannelClosed)
+    }
+
+    pub fn resize_display(
+        &self,
+        width: u16,
+        height: u16,
+        scale_factor: u32,
+    ) -> Result<(), CoreError> {
+        self.cmd_tx
+            .send(SessionCommand::ResizeDisplay {
+                width,
+                height,
+                scale_factor,
+            })
             .map_err(|_| CoreError::ChannelClosed)
     }
 
@@ -433,8 +450,10 @@ async fn run_session_task(
 
     let mut cur_width = connection_result.desktop_size.width;
     let mut cur_height = connection_result.desktop_size.height;
+    let mut cur_scale_factor = MonitorLayoutEntry::adjust_desktop_scale_factor(config.scale_factor);
     let mut decode_fb = Framebuffer::new(cur_width, cur_height);
-    let framebuffer = ActiveFramebuffer(framebuffer);
+    let framebuffer = ActiveFramebuffer::new(framebuffer);
+    let _active_audio = ActiveAudioBuffer::register(Arc::clone(&audio_buffer));
 
     let mut input_ctrl = InputController::new(cur_width, cur_height);
     let mut cursor = CursorTracker {
@@ -463,6 +482,8 @@ async fn run_session_task(
 
     let mut staged = StagedFrame::default();
     let mut has_frame_markers = false;
+    let mut pending_resize: Option<(u16, u16, u32)> = None;
+    let mut last_resize_sent: Option<(u32, u32, u32)> = None;
     const MAX_CONSECUTIVE_PRIORITY_CMDS: u8 = 8;
     let mut deferred_cmd: Option<SessionCommand> = None;
     let mut consecutive_priority_cmds: u8 = 0;
@@ -585,6 +606,7 @@ async fn run_session_task(
                         if let Some((new_w, new_h)) = decode_fb.sync_dimensions_from_image() {
                             cur_width = new_w;
                             cur_height = new_h;
+                            last_resize_sent = None;
                             staged.dirty.clear();
                             staged.deadline = None;
                             staged.announce_resize = true;
@@ -694,6 +716,29 @@ async fn run_session_task(
                             }
                         }
 
+                        if action == Action::X224
+                            && terminate_reason.is_none()
+                            && !do_deactivate
+                            && pending_resize.is_some()
+                            && active_stage.display_control_ready() == Some(true)
+                            && let Some((w, h, scale)) = pending_resize.take()
+                            && let Err(err) = try_send_display_resize(
+                                &mut active_stage,
+                                &mut framed,
+                                cur_width,
+                                cur_height,
+                                &mut cur_scale_factor,
+                                w,
+                                h,
+                                scale,
+                                &mut pending_resize,
+                                &mut last_resize_sent,
+                            )
+                            .await
+                        {
+                            terminate_reason = Some(err.to_string());
+                        }
+
                         let frame_complete = prescan_sync
                             || saw_fastpath_frame_ack
                             || (action == Action::X224 && saw_graphics_in_pdu);
@@ -757,6 +802,7 @@ async fn run_session_task(
                             {
                                 Ok((new_w, new_h, new_share_id)) => {
                                     active_stage.set_share_id(new_share_id);
+                                    last_resize_sent = None;
                                     if new_w != cur_width || new_h != cur_height {
                                         cur_width = new_w;
                                         cur_height = new_h;
@@ -891,6 +937,45 @@ async fn run_session_task(
                             jb.set_user_volume(vol);
                         }
                     }
+                    SessionCommand::ResizeDisplay {
+                        mut width,
+                        mut height,
+                        mut scale_factor,
+                    } => {
+                        while let Ok(next_cmd) = cmd_rx.try_recv() {
+                            match next_cmd {
+                                SessionCommand::ResizeDisplay {
+                                    width: nw,
+                                    height: nh,
+                                    scale_factor: nscale,
+                                } => {
+                                    width = nw;
+                                    height = nh;
+                                    scale_factor = nscale;
+                                }
+                                other => {
+                                    deferred_cmd = Some(other);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Err(err) = try_send_display_resize(
+                            &mut active_stage,
+                            &mut framed,
+                            cur_width,
+                            cur_height,
+                            &mut cur_scale_factor,
+                            width,
+                            height,
+                            scale_factor,
+                            &mut pending_resize,
+                            &mut last_resize_sent,
+                        )
+                        .await
+                        {
+                            warn!(error = %err, "failed to send display resize");
+                        }
+                    }
                     SessionCommand::Disconnect => {
                         flush_staged_frame(
                             &mut staged,
@@ -983,6 +1068,73 @@ async fn run_session_task(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn try_send_display_resize(
+    active_stage: &mut ActiveStage,
+    framed: &mut ironrdp_tokio::TokioFramed<ironrdp_tls::TlsStream<tokio::net::TcpStream>>,
+    cur_width: u16,
+    cur_height: u16,
+    cur_scale_factor: &mut u32,
+    width: u16,
+    height: u16,
+    scale_factor: u32,
+    pending_resize: &mut Option<(u16, u16, u32)>,
+    last_resize_sent: &mut Option<(u32, u32, u32)>,
+) -> Result<bool, CoreError> {
+    let (adj_w, adj_h) =
+        MonitorLayoutEntry::adjust_display_size(u32::from(width), u32::from(height));
+    let adj_scale = MonitorLayoutEntry::adjust_desktop_scale_factor(scale_factor);
+
+    if adj_w == u32::from(cur_width)
+        && adj_h == u32::from(cur_height)
+        && adj_scale == *cur_scale_factor
+    {
+        *pending_resize = None;
+        *last_resize_sent = None;
+        return Ok(true);
+    }
+
+    if *last_resize_sent == Some((adj_w, adj_h, adj_scale)) {
+        *pending_resize = None;
+        return Ok(true);
+    }
+
+    match active_stage.display_control_ready() {
+        Some(true) => match active_stage.encode_resize(adj_w, adj_h, Some(adj_scale), None) {
+            Some(Ok(bytes)) => {
+                debug!(
+                    width = adj_w,
+                    height = adj_h,
+                    scale = adj_scale,
+                    "sending display resize"
+                );
+                framed.write_all(&bytes).await?;
+                *cur_scale_factor = adj_scale;
+                *last_resize_sent = Some((adj_w, adj_h, adj_scale));
+                *pending_resize = None;
+                Ok(true)
+            }
+            Some(Err(err)) => {
+                warn!(error = %err, adj_w, adj_h, "failed encoding display resize");
+                *pending_resize = None;
+                Ok(false)
+            }
+            None => {
+                *pending_resize = Some((width, height, scale_factor));
+                Ok(false)
+            }
+        },
+        Some(false) => {
+            *pending_resize = Some((width, height, scale_factor));
+            Ok(false)
+        }
+        None => {
+            *pending_resize = None;
+            Ok(false)
+        }
+    }
+}
+
 async fn send_fastpath_input(
     active_stage: &mut ActiveStage,
     decode_fb: &mut Framebuffer,
@@ -1010,7 +1162,8 @@ mod tests {
     fn empty_frame_sync_does_not_publish_pixels() {
         let mut staged = StagedFrame::default();
         let decode = Framebuffer::new(16, 16);
-        let published = ActiveFramebuffer(Arc::new(RwLock::new(PublishedFramebuffer::new(16, 16))));
+        let published =
+            ActiveFramebuffer::new(Arc::new(RwLock::new(PublishedFramebuffer::new(16, 16))));
         let (events, mut rx) = mpsc::unbounded_channel();
 
         flush_staged_frame(
@@ -1031,7 +1184,7 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(published.0.write().unwrap().take_dirty(true), None);
+        assert_eq!(published.framebuffer.write().unwrap().take_dirty(true), None);
     }
 
     static SINK_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -1049,7 +1202,14 @@ mod tests {
         }
 
         impl FramePresentSink for TestSink {
-            fn present_rgba(&self, width: u16, height: u16, rgba: &[u8]) -> bool {
+            fn present_rgba(
+                &self,
+                _session_id: u64,
+                width: u16,
+                height: u16,
+                rgba: &[u8],
+                _dirty: &[DirtyRect],
+            ) -> bool {
                 let published = self
                     .framebuffer
                     .try_write()
@@ -1067,9 +1227,10 @@ mod tests {
             }
         }
 
-        let published = ActiveFramebuffer(Arc::new(RwLock::new(PublishedFramebuffer::new(16, 16))));
+        let published =
+            ActiveFramebuffer::new(Arc::new(RwLock::new(PublishedFramebuffer::new(16, 16))));
         let sink = Arc::new(TestSink {
-            framebuffer: Arc::clone(&published.0),
+            framebuffer: Arc::clone(&published.framebuffer),
             succeeds: AtomicBool::new(true),
         });
         let _reset_sink = ResetSink;
@@ -1136,7 +1297,14 @@ mod tests {
         }
 
         impl FramePresentSink for RetainingSink {
-            fn present_rgba(&self, width: u16, height: u16, rgba: &[u8]) -> bool {
+            fn present_rgba(
+                &self,
+                _session_id: u64,
+                width: u16,
+                height: u16,
+                rgba: &[u8],
+                _dirty: &[DirtyRect],
+            ) -> bool {
                 if !self.succeeds.load(Ordering::Relaxed) {
                     return false;
                 }
@@ -1173,7 +1341,8 @@ mod tests {
         let _reset = ResetSink;
         set_global_frame_present_sink(Some(sink.clone()));
 
-        let published = ActiveFramebuffer(Arc::new(RwLock::new(PublishedFramebuffer::new(4, 4))));
+        let published =
+            ActiveFramebuffer::new(Arc::new(RwLock::new(PublishedFramebuffer::new(4, 4))));
         let sentinel = [0xAA, 0xBB, 0xCC, 0xFF].repeat(4 * 4);
         let full = DirtyRect {
             x: 0,
@@ -1182,7 +1351,7 @@ mod tests {
             h: 4,
         };
         published
-            .0
+            .framebuffer
             .write()
             .unwrap()
             .commit_rgba_slice(4, 4, &sentinel, full);
@@ -1199,8 +1368,11 @@ mod tests {
         assert!(direct);
         assert_eq!(reported, Some(full));
         // Fallback buffer stays unready and keeps its sentinel pixels (copy skipped).
-        assert!(!published.0.read().unwrap().is_ready());
-        assert_eq!(&published.0.read().unwrap().data()[0..4], &[0xAA, 0xBB, 0xCC, 0xFF]);
+        assert!(!published.framebuffer.read().unwrap().is_ready());
+        assert_eq!(
+            &published.framebuffer.read().unwrap().data()[0..4],
+            &[0xAA, 0xBB, 0xCC, 0xFF]
+        );
         assert_eq!(latest_published_frame().unwrap().2[0..4], [0, 0, 0, 0]);
 
         // Second frame of same size produces no full-frame/resize notification.
@@ -1208,23 +1380,29 @@ mod tests {
         assert!(direct2);
         assert_eq!(reported2, None);
         assert_eq!(
-            retained_frame_for(&published.0).unwrap().2[0..4],
+            retained_frame_for(&published.framebuffer).unwrap().2[0..4],
             [0, 0, 0, 0]
         );
 
         // Detaching the retaining sink writes its latest frame back so software
         // fallback (forceFull pull on a static desktop) never renders black.
         set_global_frame_present_sink(None);
-        assert!(published.0.read().unwrap().is_ready());
-        assert_eq!(&published.0.read().unwrap().data()[0..4], &[0, 0, 0, 0]);
-        assert_eq!(published.0.write().unwrap().take_dirty(true), Some(full));
+        assert!(published.framebuffer.read().unwrap().is_ready());
+        assert_eq!(
+            &published.framebuffer.read().unwrap().data()[0..4],
+            &[0, 0, 0, 0]
+        );
+        assert_eq!(
+            published.framebuffer.write().unwrap().take_dirty(true),
+            Some(full)
+        );
 
         // Re-attach, reset fallback to unready sentinel, and verify publish failure fallback.
         set_global_frame_present_sink(Some(sink.clone()));
-        published.0.write().unwrap().resize(8, 8);
-        published.0.write().unwrap().resize(4, 4);
+        published.framebuffer.write().unwrap().resize(8, 8);
+        published.framebuffer.write().unwrap().resize(4, 4);
         published
-            .0
+            .framebuffer
             .write()
             .unwrap()
             .commit_rgba_slice(4, 4, &sentinel, full);
@@ -1232,8 +1410,11 @@ mod tests {
         let (reported_fb, direct_fb) = published.publish(&decoded, &dirty);
         assert!(!direct_fb);
         assert_eq!(reported_fb, Some(full));
-        assert!(published.0.read().unwrap().is_ready());
-        assert_eq!(&published.0.read().unwrap().data()[0..4], &[0, 0, 0, 0]);
+        assert!(published.framebuffer.read().unwrap().is_ready());
+        assert_eq!(
+            &published.framebuffer.read().unwrap().data()[0..4],
+            &[0, 0, 0, 0]
+        );
 
         drop(published);
         assert_eq!(sink.cleared.load(Ordering::Relaxed), 1);

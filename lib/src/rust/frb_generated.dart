@@ -92,6 +92,13 @@ abstract class RustLibApi extends BaseApi {
     required int framesPlayedSinceLastRead,
   });
 
+  void crateApiFfiSessionHandleResizeDisplay({
+    required FfiSessionHandle that,
+    required int width,
+    required int height,
+    required int scaleFactor,
+  });
+
   void crateApiFfiSessionHandleSendPointerEvent({
     required FfiSessionHandle that,
     required int x,
@@ -302,6 +309,43 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(
         debugName: "FfiSessionHandle_read_audio_pcm",
         argNames: ["that", "requestedFrames", "framesPlayedSinceLastRead"],
+      );
+
+  @override
+  void crateApiFfiSessionHandleResizeDisplay({
+    required FfiSessionHandle that,
+    required int width,
+    required int height,
+    required int scaleFactor,
+  }) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerFfiSessionHandle(
+            that,
+            serializer,
+          );
+          sse_encode_u_16(width, serializer);
+          sse_encode_u_16(height, serializer);
+          sse_encode_u_32(scaleFactor, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 18)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiFfiSessionHandleResizeDisplayConstMeta,
+        argValues: [that, width, height, scaleFactor],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiFfiSessionHandleResizeDisplayConstMeta =>
+      const TaskConstMeta(
+        debugName: "FfiSessionHandle_resize_display",
+        argNames: ["that", "width", "height", "scaleFactor"],
       );
 
   @override
@@ -2136,6 +2180,17 @@ class FfiSessionHandleImpl extends RustOpaque implements FfiSessionHandle {
     that: this,
     requestedFrames: requestedFrames,
     framesPlayedSinceLastRead: framesPlayedSinceLastRead,
+  );
+
+  void resizeDisplay({
+    required int width,
+    required int height,
+    required int scaleFactor,
+  }) => RustLib.instance.api.crateApiFfiSessionHandleResizeDisplay(
+    that: this,
+    width: width,
+    height: height,
+    scaleFactor: scaleFactor,
   );
 
   void sendPointerEvent({

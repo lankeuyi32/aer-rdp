@@ -1,9 +1,11 @@
 use sha2::{Digest, Sha256};
 
 pub mod audio;
+pub mod audio_output;
 pub mod connector;
 mod frame_present;
 pub mod framebuffer;
+pub mod h264;
 pub mod input;
 pub mod rdpsnd;
 pub mod session;
@@ -12,11 +14,13 @@ pub mod tls;
 pub mod types;
 
 pub use audio::{AudioJitterBuffer, AudioStreamFormat};
+pub use audio_output::{ActiveAudioBuffer, active_audio_buffer};
 pub use frame_present::{
     FramePresentSink, active_session_id, get_global_frame_present_sink, latest_published_frame,
     set_global_frame_present_sink,
 };
 pub use framebuffer::{DirtyRect, Framebuffer};
+pub use h264::{H264DecoderFactory, set_h264_decoder_factory};
 pub use session::{SessionHandle, connect};
 pub use types::{
     AudioMode, AudioReadStats, AudioSyncStats, AuthCredentials, BandwidthMode, CertInfo,

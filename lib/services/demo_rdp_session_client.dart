@@ -80,6 +80,7 @@ class DemoRdpSessionController implements RdpSessionController {
   int _waveConfirms = 0;
   int _markerColorSeed = 0;
   bool _started = false;
+  bool _active = false;
   bool _disposed = false;
 
   Completer<CertTrustDecision>? _certCompleter;
@@ -146,6 +147,7 @@ class DemoRdpSessionController implements RdpSessionController {
       if (_disposed) return;
     }
 
+    _active = true;
     _dirty = true;
     _emitState(SessionState.active(width: _fbWidth, height: _fbHeight));
     _emit(
@@ -320,6 +322,39 @@ class DemoRdpSessionController implements RdpSessionController {
   }
 
   @override
+  Future<void> resizeDisplay({
+    required int width,
+    required int height,
+    required int scaleFactor,
+  }) async {
+    if (_disposed) return;
+    final int nextWidth = (width.clamp(200, 3840)) & ~1;
+    final int nextHeight = height.clamp(200, 3840);
+    if (nextWidth == _fbWidth && nextHeight == _fbHeight) {
+      return;
+    }
+    _fbWidth = nextWidth;
+    _fbHeight = nextHeight;
+    _rgba = Uint8List(_fbWidth * _fbHeight * 4);
+    _paintSyntheticDesktop(markerX: _fbWidth ~/ 2, markerY: _fbHeight ~/ 2);
+    if (_active) {
+      _emitState(SessionState.active(width: _fbWidth, height: _fbHeight));
+      _emit(
+        FrameUpdatedEvent(
+          dirtyX: 0,
+          dirtyY: 0,
+          dirtyW: _fbWidth,
+          dirtyH: _fbHeight,
+          width: _fbWidth,
+          height: _fbHeight,
+          frameSync: true,
+          presentationMs: 16,
+        ),
+      );
+    }
+  }
+
+  @override
   Future<FramePatch?> takeFramePatch({bool forceFull = false}) async {
     if (!forceFull && !_dirty) {
       return null;
@@ -361,6 +396,7 @@ class DemoRdpSessionController implements RdpSessionController {
 
   @override
   Future<void> disconnect() async {
+    _active = false;
     if (_certCompleter != null && !_certCompleter!.isCompleted) {
       _certCompleter!.complete(CertTrustDecision.reject);
     }

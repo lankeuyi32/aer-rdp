@@ -254,6 +254,24 @@ class RustRdpSessionController implements RdpSessionController {
   }
 
   @override
+  Future<void> resizeDisplay({
+    required int width,
+    required int height,
+    required int scaleFactor,
+  }) async {
+    if (_disposed) return;
+    try {
+      _handle.resizeDisplay(
+        width: width,
+        height: height,
+        scaleFactor: scaleFactor,
+      );
+    } catch (_) {
+      // Ignore already-closed channel on resize race.
+    }
+  }
+
+  @override
   Future<FramePatch?> takeFramePatch({bool forceFull = false}) async {
     if (_disposed) return null;
     final patch = await _handle.takeFramePatch(forceFull: forceFull);

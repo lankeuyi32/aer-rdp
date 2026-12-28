@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import Flutter
 import Foundation
@@ -100,11 +101,13 @@ final class AudioEngineSink {
         "paused": true,
       ]
     }
+    let channelCount = channels
+    let activeGen = generation
+    lock.unlock()
 
-    let bytesPerFrame = channels * 2
+    let bytesPerFrame = channelCount * 2
     let frameCount = bytesPerFrame > 0 ? (data.count / bytesPerFrame) : 0
     if frameCount <= 0 {
-      lock.unlock()
       return [
         "framesPlayedDelta": deltaFrames,
         "paused": false,
@@ -115,7 +118,6 @@ final class AudioEngineSink {
       pcmFormat: format,
       frameCapacity: AVAudioFrameCount(frameCount)
     ) else {
-      lock.unlock()
       return [
         "framesPlayedDelta": deltaFrames,
         "paused": false,
@@ -124,28 +126,67 @@ final class AudioEngineSink {
 
     buffer.frameLength = AVAudioFrameCount(frameCount)
     guard let floatChannelData = buffer.floatChannelData else {
-      lock.unlock()
       return [
         "framesPlayedDelta": deltaFrames,
         "paused": false,
       ]
     }
 
-    let channelCount = channels
-    data.withUnsafeBytes { rawBuffer in
-      let bytes = rawBuffer.bindMemory(to: UInt8.self)
-      for frame in 0..<frameCount {
+    let sampleCount = frameCount * channelCount
+    let byteCount = sampleCount * MemoryLayout<Int16>.size
+    let convert: (UnsafePointer<Int16>) -> Void = { src in
+      var scale: Float = 1.0 / 32768.0
+      let count = vDSP_Length(frameCount)
+      if channelCount == 1 {
+        let dst = floatChannelData[0]
+        vDSP_vflt16(src, 1, dst, 1, count)
+        vDSP_vsmul(dst, 1, &scale, dst, 1, count)
+      } else {
+        let stride = vDSP_Stride(channelCount)
         for ch in 0..<channelCount {
-          let offset = (frame * channelCount + ch) * 2
-          let lo = UInt16(bytes[offset])
-          let hi = UInt16(bytes[offset + 1])
-          let sample = Int16(bitPattern: lo | (hi << 8))
-          floatChannelData[ch][frame] = Float(sample) / 32768.0
+          let dst = floatChannelData[ch]
+          vDSP_vflt16(src.advanced(by: ch), stride, dst, 1, count)
+          vDSP_vsmul(dst, 1, &scale, dst, 1, count)
         }
       }
     }
 
-    let activeGen = generation
+    data.withUnsafeBytes { rawBuffer in
+      guard let baseAddress = rawBuffer.baseAddress else { return }
+      if Int(bitPattern: baseAddress) % MemoryLayout<Int16>.alignment == 0 {
+        let bounded = UnsafeRawBufferPointer(rebasing: rawBuffer.prefix(byteCount))
+        let samples = bounded.bindMemory(to: Int16.self)
+        if let sampleBase = samples.baseAddress {
+          convert(sampleBase)
+        }
+      } else {
+        var aligned = [Int16](repeating: 0, count: sampleCount)
+        aligned.withUnsafeMutableBytes { dstRaw in
+          if let dstBase = dstRaw.baseAddress {
+            dstBase.copyMemory(from: baseAddress, byteCount: byteCount)
+          }
+        }
+        aligned.withUnsafeBufferPointer { alignedBuf in
+          if let alignedBase = alignedBuf.baseAddress {
+            convert(alignedBase)
+          }
+        }
+      }
+    }
+
+    lock.lock()
+    guard isOpen,
+          !isPaused,
+          !isInterrupted,
+          generation == activeGen
+    else {
+      lock.unlock()
+      return [
+        "framesPlayedDelta": deltaFrames,
+        "paused": true,
+      ]
+    }
+
     if !activeEngine.isRunning {
       lock.unlock()
       var started = false

@@ -132,6 +132,12 @@ abstract class RdpSessionController {
 
   Future<void> setAudioVolume(double volume);
 
+  Future<void> resizeDisplay({
+    required int width,
+    required int height,
+    required int scaleFactor,
+  }) async {}
+
   Future<FramePatch?> takeFramePatch({bool forceFull = false});
 
   AudioStats readAudioPcm({

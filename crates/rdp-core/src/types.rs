@@ -174,6 +174,11 @@ pub enum SessionCommand {
     },
     SetAudioMute(bool),
     SetAudioVolume(f32),
+    ResizeDisplay {
+        width: u16,
+        height: u16,
+        scale_factor: u32,
+    },
     Disconnect,
 }
 

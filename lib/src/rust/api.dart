@@ -48,6 +48,12 @@ abstract class FfiSessionHandle implements RustOpaqueInterface {
     required int framesPlayedSinceLastRead,
   });
 
+  void resizeDisplay({
+    required int width,
+    required int height,
+    required int scaleFactor,
+  });
+
   void sendPointerEvent({
     required int x,
     required int y,

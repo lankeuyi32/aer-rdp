@@ -87,6 +87,13 @@ class FakeAudioSession implements RdpSessionController {
   Future<void> setAudioVolume(double volume) async => lastVolume = volume;
 
   @override
+  Future<void> resizeDisplay({
+    required int width,
+    required int height,
+    required int scaleFactor,
+  }) async {}
+
+  @override
   Future<void> disconnect() async {}
 
   @override

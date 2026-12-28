@@ -6,7 +6,14 @@ use crate::framebuffer::{DirtyRect, Framebuffer, PublishedFramebuffer};
 /// Presents a complete, tightly packed RGBA8888 frame.
 pub trait FramePresentSink: Send + Sync {
     /// Returns whether the frame was presented directly (or accepted for async presentation).
-    fn present_rgba(&self, width: u16, height: u16, rgba: &[u8]) -> bool;
+    fn present_rgba(
+        &self,
+        session_id: u64,
+        width: u16,
+        height: u16,
+        rgba: &[u8],
+        dirty: &[DirtyRect],
+    ) -> bool;
 
     /// Returns true when the sink retains its own copy of the latest presented frame,
     /// allowing `ActiveFramebuffer` to skip redundant copies into `PublishedFramebuffer`.
@@ -118,9 +125,30 @@ pub fn latest_published_frame() -> Option<(u16, u16, Vec<u8>)> {
 }
 
 /// Tracks a publication source for the lifetime of the session task.
-pub(crate) struct ActiveFramebuffer(pub(crate) Arc<RwLock<PublishedFramebuffer>>);
+pub(crate) struct ActiveFramebuffer {
+    pub(crate) framebuffer: Arc<RwLock<PublishedFramebuffer>>,
+    session_id: u64,
+}
 
 impl ActiveFramebuffer {
+    pub(crate) fn new(framebuffer: Arc<RwLock<PublishedFramebuffer>>) -> Self {
+        let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut presentation = PRESENTATION.lock().unwrap();
+            presentation.latest = Arc::downgrade(&framebuffer);
+            presentation.session_id = Some(session_id);
+        }
+        Self {
+            framebuffer,
+            session_id,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
     pub(crate) fn publish(
         &self,
         decoded: &Framebuffer,
@@ -128,10 +156,11 @@ impl ActiveFramebuffer {
     ) -> (Option<DirtyRect>, bool) {
         let sink = {
             let mut presentation = PRESENTATION.lock().unwrap();
-            let same_session = std::ptr::eq(presentation.latest.as_ptr(), Arc::as_ptr(&self.0));
-            if !same_session || presentation.session_id.is_none() {
-                presentation.latest = Arc::downgrade(&self.0);
-                presentation.session_id = Some(NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed));
+            let same_session = presentation.session_id == Some(self.session_id)
+                && std::ptr::eq(presentation.latest.as_ptr(), Arc::as_ptr(&self.framebuffer));
+            if !same_session {
+                presentation.latest = Arc::downgrade(&self.framebuffer);
+                presentation.session_id = Some(self.session_id);
             }
             presentation.sink.clone()
         };
@@ -145,24 +174,24 @@ impl ActiveFramebuffer {
             // concurrent detach flushing into `PublishedFramebuffer` cannot be overwritten
             // back to `ready = false` after `present_rgba` returns `true`.
             let full = if self
-                .0
+                .framebuffer
                 .read()
                 .expect("framebuffer lock")
                 .matches_direct_frame(w, h)
             {
                 None
             } else {
-                self.0
+                self.framebuffer
                     .write()
                     .expect("framebuffer lock")
                     .note_direct_frame(w, h)
             };
-            if sink.present_rgba(w, h, decoded.data()) {
+            if sink.present_rgba(self.session_id, w, h, decoded.data(), dirty) {
                 return (full, true);
             }
             // Sink rejected/failed; fall back to publishing a complete frame.
             let full = self
-                .0
+                .framebuffer
                 .write()
                 .expect("framebuffer lock")
                 .publish_from(decoded, dirty);
@@ -170,12 +199,18 @@ impl ActiveFramebuffer {
         }
 
         let full = self
-            .0
+            .framebuffer
             .write()
             .expect("framebuffer lock")
             .publish_from(decoded, dirty);
         let presented = sink.is_some_and(|sink| {
-            sink.present_rgba(decoded.width(), decoded.height(), decoded.data())
+            sink.present_rgba(
+                self.session_id,
+                decoded.width(),
+                decoded.height(),
+                decoded.data(),
+                dirty,
+            )
         });
         (full, presented)
     }
@@ -185,7 +220,7 @@ impl Drop for ActiveFramebuffer {
     fn drop(&mut self) {
         let sink = {
             let mut presentation = PRESENTATION.lock().unwrap();
-            if std::ptr::eq(presentation.latest.as_ptr(), Arc::as_ptr(&self.0)) {
+            if presentation.session_id == Some(self.session_id) {
                 presentation.latest = Weak::new();
                 presentation.session_id = None;
                 presentation.sink.clone()
@@ -196,5 +231,135 @@ impl Drop for ActiveFramebuffer {
         if let Some(sink) = sink {
             sink.clear_latest_frame();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct ResetSink;
+    impl Drop for ResetSink {
+        fn drop(&mut self) {
+            set_global_frame_present_sink(None);
+        }
+    }
+
+    type PresentCall = (u64, u16, u16, Vec<DirtyRect>);
+
+    struct RecordingSink {
+        retains: bool,
+        calls: Mutex<Vec<PresentCall>>,
+        cleared: AtomicUsize,
+    }
+
+    impl RecordingSink {
+        fn new(retains: bool) -> Arc<Self> {
+            Arc::new(Self {
+                retains,
+                calls: Mutex::new(Vec::new()),
+                cleared: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl FramePresentSink for RecordingSink {
+        fn present_rgba(
+            &self,
+            session_id: u64,
+            width: u16,
+            height: u16,
+            _rgba: &[u8],
+            dirty: &[DirtyRect],
+        ) -> bool {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((session_id, width, height, dirty.to_vec()));
+            true
+        }
+
+        fn retains_latest_frame(&self) -> bool {
+            self.retains
+        }
+
+        fn clear_latest_frame(&self) {
+            self.cleared.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn eager_session_id_registered_before_first_publish() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetSink;
+
+        let active = ActiveFramebuffer::new(Arc::new(RwLock::new(PublishedFramebuffer::new(8, 8))));
+        assert_eq!(active_session_id(), Some(active.session_id()));
+
+        drop(active);
+        assert_eq!(active_session_id(), None);
+    }
+
+    #[test]
+    fn publish_forwards_session_id_and_dirty_rects_to_sink() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetSink;
+
+        let dirty = [
+            DirtyRect {
+                x: 2,
+                y: 3,
+                w: 4,
+                h: 5,
+            },
+            DirtyRect {
+                x: 10,
+                y: 6,
+                w: 3,
+                h: 2,
+            },
+        ];
+
+        for retains in [true, false] {
+            let sink = RecordingSink::new(retains);
+            set_global_frame_present_sink(Some(sink.clone()));
+
+            let active =
+                ActiveFramebuffer::new(Arc::new(RwLock::new(PublishedFramebuffer::new(16, 12))));
+            let decoded = Framebuffer::new(16, 12);
+            let (_, presented) = active.publish(&decoded, &dirty);
+            assert!(presented);
+
+            let calls = sink.calls.lock().unwrap().clone();
+            assert_eq!(calls, vec![(active.session_id(), 16, 12, dirty.to_vec())]);
+        }
+    }
+
+    #[test]
+    fn dropping_old_session_does_not_clobber_newer_session() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetSink;
+
+        let sink = RecordingSink::new(true);
+        set_global_frame_present_sink(Some(sink.clone()));
+
+        let first = ActiveFramebuffer::new(Arc::new(RwLock::new(PublishedFramebuffer::new(8, 8))));
+        assert_eq!(active_session_id(), Some(first.session_id()));
+
+        let second = ActiveFramebuffer::new(Arc::new(RwLock::new(PublishedFramebuffer::new(8, 8))));
+        assert!(second.session_id() > first.session_id());
+        assert_eq!(active_session_id(), Some(second.session_id()));
+
+        drop(first);
+        assert_eq!(active_session_id(), Some(second.session_id()));
+        assert_eq!(sink.cleared.load(Ordering::Relaxed), 0);
+
+        drop(second);
+        assert_eq!(active_session_id(), None);
+        assert_eq!(sink.cleared.load(Ordering::Relaxed), 1);
     }
 }
