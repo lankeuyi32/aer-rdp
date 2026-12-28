@@ -5,8 +5,47 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rdp_core::audio_output::active_audio_buffer;
+use rdp_core::stats::{audio_backend, record_audio_backend};
 use rdp_core::{AudioJitterBuffer, AudioStreamFormat};
 use tracing::{info, warn};
+
+const ANDROID_LOG_INFO: c_int = 4;
+const ANDROID_LOG_WARN: c_int = 5;
+
+#[link(name = "log")]
+unsafe extern "C" {
+    fn __android_log_print(prio: c_int, tag: *const c_char, fmt: *const c_char, ...) -> c_int;
+}
+
+fn log_info(msg: &str) {
+    info!("{msg}");
+    let len = msg.len().min(c_int::MAX as usize) as c_int;
+    // SAFETY: Tag and format are static NUL-terminated C strings; `%.*s` reads at most `len` bytes.
+    unsafe {
+        let _ = __android_log_print(
+            ANDROID_LOG_INFO,
+            c"AerRdpAudio".as_ptr(),
+            c"%.*s".as_ptr(),
+            len,
+            msg.as_ptr().cast::<c_char>(),
+        );
+    }
+}
+
+fn log_warn(msg: &str) {
+    warn!("{msg}");
+    let len = msg.len().min(c_int::MAX as usize) as c_int;
+    // SAFETY: Tag and format are static NUL-terminated C strings; `%.*s` reads at most `len` bytes.
+    unsafe {
+        let _ = __android_log_print(
+            ANDROID_LOG_WARN,
+            c"AerRdpAudio".as_ptr(),
+            c"%.*s".as_ptr(),
+            len,
+            msg.as_ptr().cast::<c_char>(),
+        );
+    }
+}
 
 // Android Bionic `<dlfcn.h>` defines different `RTLD_NOW` values for LP64 vs ILP32.
 #[cfg(target_pointer_width = "64")]
@@ -87,7 +126,7 @@ fn load_aaudio_api() -> Option<&'static AAudioApi> {
         // intentionally retained for process lifetime because the function pointers are `'static`.
         let handle = unsafe { dlopen(c"libaaudio.so".as_ptr(), RTLD_NOW) };
         if handle.is_null() {
-            info!("dlopen(libaaudio.so) unavailable on this device; falling back to AudioTrack");
+            log_info("dlopen(libaaudio.so) unavailable on this device; falling back to AudioTrack");
             return None;
         }
 
@@ -97,7 +136,7 @@ fn load_aaudio_api() -> Option<&'static AAudioApi> {
                 // SAFETY: `handle` is valid and `sym` is NUL-terminated.
                 let ptr = unsafe { dlsym(handle, sym.as_ptr()) };
                 if ptr.is_null() {
-                    warn!(symbol = ?sym, "missing required symbol in libaaudio.so");
+                    log_warn(&format!("missing required symbol in libaaudio.so: {sym:?}"));
                     return None;
                 }
                 // SAFETY: `ptr` is non-null and matches the Android NDK AAudio C ABI `$ty`.
@@ -249,7 +288,7 @@ impl OpenedStream {
         // SAFETY: `builder` is a valid out-pointer.
         let create_res = unsafe { (api.create_stream_builder)(&mut builder) };
         if create_res != AAUDIO_OK || builder.is_null() {
-            warn!(error = create_res, "AAudio_createStreamBuilder failed");
+            log_warn(&format!("AAudio_createStreamBuilder failed: error={create_res}"));
             return None;
         }
 
@@ -283,10 +322,9 @@ impl OpenedStream {
         }
 
         if open_res != AAUDIO_OK || stream_ptr.is_null() {
-            warn!(
-                error = open_res,
-                sample_rate, channels, "AAudioStreamBuilder_openStream failed"
-            );
+            log_warn(&format!(
+                "AAudioStreamBuilder_openStream failed: error={open_res} rate={sample_rate} ch={channels}"
+            ));
             return None;
         }
 
@@ -305,22 +343,15 @@ impl OpenedStream {
 
         let start_res = opened.request_start();
         if start_res != AAUDIO_OK {
-            warn!(
-                error = start_res,
-                sample_rate, channels, "AAudioStream_requestStart failed"
-            );
+            log_warn(&format!(
+                "AAudioStream_requestStart failed: error={start_res} rate={sample_rate} ch={channels}"
+            ));
             return None;
         }
 
-        info!(
-            sample_rate,
-            channels,
-            frames_per_burst,
-            capacity,
-            target_buf,
-            actual_buf,
-            "Native Android AAudio stream started"
-        );
+        log_info(&format!(
+            "Native Android AAudio stream opened and started: rate={sample_rate} ch={channels} burst={frames_per_burst} cap={capacity} target_buf={target_buf} actual_buf={actual_buf}"
+        ));
         Some(opened)
     }
 
@@ -353,6 +384,7 @@ impl OpenedStream {
 
 impl Drop for OpenedStream {
     fn drop(&mut self) {
+        log_info("Closing native Android AAudio stream");
         // SAFETY: `self.raw` is exclusively owned and closed exactly once on drop.
         unsafe {
             let _ = (self.api.stream_request_stop)(self.raw);
@@ -419,6 +451,7 @@ impl AndroidAudioEngine {
             return false;
         }
         let Some(api) = load_aaudio_api() else {
+            record_audio_backend(audio_backend::PLATFORM_FALLBACK);
             return false;
         };
         let Some((session_id, jitter_buffer)) = active_audio_buffer() else {
@@ -428,6 +461,7 @@ impl AndroidAudioEngine {
         {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !state.worker_alive {
+                record_audio_backend(audio_backend::PLATFORM_FALLBACK);
                 return false;
             }
         }
@@ -437,8 +471,10 @@ impl AndroidAudioEngine {
         self.stop();
 
         let Some(opened) = OpenedStream::open_and_start(api, sample_rate, channels) else {
+            record_audio_backend(audio_backend::PLATFORM_FALLBACK);
             return false;
         };
+        record_audio_backend(audio_backend::DIRECT_NATIVE);
 
         let format = AudioStreamFormat {
             sample_rate: sample_rate as u32,
@@ -588,12 +624,13 @@ impl AndroidAudioEngine {
                 last_virtual_tick = Instant::now();
                 virtual_frame_rem = 0.0;
                 last_reopen_attempt = None;
-                info!(
-                    session_id,
-                    sample_rate = active_format.sample_rate,
-                    channels = active_format.channels,
-                    "Native Android AAudio worker attached to session"
-                );
+                log_info(&format!(
+                    "Native Android AAudio worker attached: session={session_id} rate={} ch={}",
+                    active_format.sample_rate, active_format.channels
+                ));
+                if stream.is_some() {
+                    record_audio_backend(audio_backend::DIRECT_NATIVE);
+                }
             } else if let Some(unexpected_pending) = pending {
                 drop(unexpected_pending);
             }
@@ -643,10 +680,9 @@ impl AndroidAudioEngine {
                         last_frames_read = s.frames_read().max(0);
                         frames_written_to_stream = last_frames_read;
                     } else {
-                        warn!(
-                            error = start_res,
-                            "AAudioStream_requestStart on resume failed; reopening"
-                        );
+                        log_warn(&format!(
+                            "AAudioStream_requestStart on resume failed: error={start_res}; reopening"
+                        ));
                         drop_stream_and_credit(
                             &mut stream,
                             Some(&jb),
@@ -702,6 +738,7 @@ impl AndroidAudioEngine {
             let Some(ref active_stream) = stream else {
                 continue;
             };
+            record_audio_backend(audio_backend::DIRECT_NATIVE);
 
             let frames_read_now = active_stream.frames_read().max(0);
             let played_delta = frames_read_now.saturating_sub(last_frames_read).max(0) as usize;
@@ -736,13 +773,13 @@ impl AndroidAudioEngine {
             };
 
             if let Some(new_fmt) = format_changed {
-                info!(
-                    old_rate = active_format.sample_rate,
-                    old_channels = active_format.channels,
-                    new_rate = new_fmt.sample_rate,
-                    new_channels = new_fmt.channels,
-                    "Audio format changed mid-session; reopening AAudio stream"
-                );
+                log_info(&format!(
+                    "Audio format changed mid-session ({}Hz/{}ch -> {}Hz/{}ch); reopening AAudio stream",
+                    active_format.sample_rate,
+                    active_format.channels,
+                    new_fmt.sample_rate,
+                    new_fmt.channels
+                ));
                 drop_stream_and_credit(
                     &mut stream,
                     Some(&jb),
@@ -796,13 +833,13 @@ impl AndroidAudioEngine {
                     }
                 } else {
                     if res == AAUDIO_ERROR_DISCONNECTED {
-                        warn!(session_id, "AAudio stream disconnected; reopening stream");
+                        log_warn(&format!(
+                            "AAudio stream disconnected (session={session_id}); reopening stream"
+                        ));
                     } else {
-                        warn!(
-                            session_id,
-                            error = res,
-                            "AAudioStream_write failed; reopening stream"
-                        );
+                        log_warn(&format!(
+                            "AAudioStream_write failed (session={session_id}, error={res}); reopening stream"
+                        ));
                     }
                     stream_failed = true;
                     break;

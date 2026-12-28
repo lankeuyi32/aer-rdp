@@ -68,6 +68,12 @@ class _PerfHudState extends State<PerfHud> {
     final graphics = version == 0
         ? '未启用 EGFX'
         : 'RDP ${version ~/ 10}.${version % 10}';
+    final h264Tag = _formatH264Backend(sample);
+    final h264Prefix = h264Tag == null ? 'H.264' : 'H.264 $h264Tag ·';
+    final audioTag = _formatAudioBackend(
+      sample[SessionStatsSample.audioBackend],
+    );
+    final audioSuffix = audioTag == null ? '' : ' · 音频 $audioTag';
     setState(() {
       _lines = [
         '桌面 ${widget.remoteWidth}×${widget.remoteHeight}',
@@ -77,7 +83,7 @@ class _PerfHudState extends State<PerfHud> {
             '码率 ${mbps.toStringAsFixed(1)} Mbps',
         '解码 平均 ${average(SessionStatsSample.pduProcessUsTotal, SessionStatsSample.pdus)}'
             ' · 最大 ${ms(sample[SessionStatsSample.pduProcessUsMax])} ms',
-        'H.264 平均 ${average(SessionStatsSample.h264UsTotal, SessionStatsSample.h264Decodes)}'
+        '$h264Prefix 平均 ${average(SessionStatsSample.h264UsTotal, SessionStatsSample.h264Decodes)}'
             ' · 最大 ${ms(sample[SessionStatsSample.h264UsMax])} ms'
             ' · ${rate(SessionStatsSample.h264Decodes)}/s',
         '图形 $graphics · 帧 ${rate(SessionStatsSample.egfxFrames)}/s'
@@ -89,9 +95,50 @@ class _PerfHudState extends State<PerfHud> {
             ' · RFX ${rate(SessionStatsSample.updatesRemoteFx)}'
             ' · 渐进 ${rate(SessionStatsSample.updatesProgressive)}',
         '呈现 平均 ${average(SessionStatsSample.presentUsTotal, SessionStatsSample.framesPresented)}'
-            ' · 最大 ${ms(sample[SessionStatsSample.presentUsMax])} ms',
+            ' · 最大 ${ms(sample[SessionStatsSample.presentUsMax])} ms$audioSuffix',
       ];
     });
+  }
+
+  static String? _formatH264Backend(SessionStatsSample sample) {
+    final backend = sample[SessionStatsSample.h264Backend];
+    final reason = _formatH264FallbackReason(
+      sample[SessionStatsSample.h264FallbackReason],
+      sample[SessionStatsSample.h264Detail],
+    );
+    return switch (backend) {
+      H264Backend.hardware => '硬解',
+      H264Backend.platformSoftware =>
+        reason != null ? '系统软解($reason)' : '系统软解',
+      H264Backend.bundledSoftware =>
+        reason != null ? '软解($reason)' : '软解(OpenH264)',
+      _ => null,
+    };
+  }
+
+  static String? _formatH264FallbackReason(int reason, int detail) {
+    String hexDetail() => '0x${detail.toUnsigned(64).toRadixString(16)}';
+    return switch (reason) {
+      H264FallbackReason.none => null,
+      H264FallbackReason.libMissing => '无libmediandk',
+      H264FallbackReason.createFailed => '创建失败',
+      H264FallbackReason.configureFailed =>
+        detail != 0 ? '配置失败 ${hexDetail()}' : '配置失败',
+      H264FallbackReason.unsupportedColorFormat => '格式 ${hexDetail()}',
+      H264FallbackReason.outputTimeout => '超时',
+      H264FallbackReason.codecError => detail != 0 ? '错误 ${hexDetail()}' : '错误',
+      H264FallbackReason.spsParseFailed => 'SPS解析失败',
+      H264FallbackReason.platformSwCodec => '仅软解组件',
+      _ => '原因$reason',
+    };
+  }
+
+  static String? _formatAudioBackend(int backend) {
+    return switch (backend) {
+      AudioBackend.aaudio => 'AAudio',
+      AudioBackend.audioTrack => 'AudioTrack',
+      _ => null,
+    };
   }
 
   @override

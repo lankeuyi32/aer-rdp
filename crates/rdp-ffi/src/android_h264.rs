@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use rdp_core::BandwidthMode;
 use rdp_core::h264::{
-    DecodedFrame, DecoderError, DecoderResult, H264Decoder, create_software_h264_decoder,
-    set_h264_decoder_factory,
+    DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame,
+    create_software_h264_decoder, set_h264_decoder_factory,
 };
+use rdp_core::stats::{h264_backend, h264_fallback, record_h264_backend, record_h264_fallback};
 use tracing::{info, warn};
 
 // Android Bionic `<dlfcn.h>` defines different `RTLD_NOW` values for LP64 vs ILP32.
@@ -17,6 +18,9 @@ const RTLD_NOW: c_int = 0x00002;
 #[cfg(target_pointer_width = "32")]
 const RTLD_NOW: c_int = 0x00000;
 
+const ANDROID_LOG_INFO: c_int = 4;
+const ANDROID_LOG_WARN: c_int = 5;
+
 const AMEDIA_OK: i32 = 0;
 const AMEDIACODEC_INFO_TRY_AGAIN_LATER: isize = -1;
 const AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED: isize = -2;
@@ -24,18 +28,63 @@ const AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED: isize = -3;
 const AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG: u32 = 2;
 
 const COLOR_FORMAT_YUV420_PLANAR: i32 = 19;
+const COLOR_FORMAT_YUV420_PACKED_PLANAR: i32 = 20;
 const COLOR_FORMAT_YUV420_SEMI_PLANAR: i32 = 21;
-const COLOR_FORMAT_YUV420_FLEXIBLE: i32 = 0x7F420888;
+const COLOR_FORMAT_YUV420_PACKED_SEMI_PLANAR: i32 = 39;
+const COLOR_FORMAT_YUV420_FLEXIBLE: i32 = 0x7F42_0888;
+const QOMX_COLOR_FORMAT_YUV420_PACKED_SEMI_PLANAR_32M: i32 = 0x7FA3_0C06;
+const QOMX_COLOR_FORMAT_YUV420_PACKED_SEMI_PLANAR_32M_MULTI_VIEW: i32 = 0x7FA3_0C09;
+
+const CANDIDATE_COLOR_FORMATS: [i32; 3] = [
+    COLOR_FORMAT_YUV420_SEMI_PLANAR,
+    COLOR_FORMAT_YUV420_PLANAR,
+    COLOR_FORMAT_YUV420_FLEXIBLE,
+];
 
 const INPUT_DEQUEUE_TIMEOUT_US: i64 = 10_000;
-const FIRST_FRAME_OUTPUT_BUDGET: Duration = Duration::from_millis(100);
-const STEADY_FRAME_OUTPUT_BUDGET: Duration = Duration::from_millis(8);
-const MAX_CONSECUTIVE_TIMEOUTS: u32 = 2;
+const FIRST_FRAME_OUTPUT_BUDGET: Duration = Duration::from_millis(150);
+const STEADY_FRAME_OUTPUT_BUDGET: Duration = Duration::from_millis(50);
+const MAX_CONSECUTIVE_TIMEOUTS: u32 = 4;
 
 #[link(name = "dl")]
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+#[link(name = "log")]
+unsafe extern "C" {
+    fn __android_log_print(prio: c_int, tag: *const c_char, fmt: *const c_char, ...) -> c_int;
+}
+
+fn log_info(msg: &str) {
+    info!("{msg}");
+    let len = msg.len().min(c_int::MAX as usize) as c_int;
+    // SAFETY: Tag and format are static NUL-terminated C strings; `%.*s` reads at most `len` bytes.
+    unsafe {
+        let _ = __android_log_print(
+            ANDROID_LOG_INFO,
+            c"AerRdpH264".as_ptr(),
+            c"%.*s".as_ptr(),
+            len,
+            msg.as_ptr().cast::<c_char>(),
+        );
+    }
+}
+
+fn log_warn(msg: &str) {
+    warn!("{msg}");
+    let len = msg.len().min(c_int::MAX as usize) as c_int;
+    // SAFETY: Tag and format are static NUL-terminated C strings; `%.*s` reads at most `len` bytes.
+    unsafe {
+        let _ = __android_log_print(
+            ANDROID_LOG_WARN,
+            c"AerRdpH264".as_ptr(),
+            c"%.*s".as_ptr(),
+            len,
+            msg.as_ptr().cast::<c_char>(),
+        );
+    }
 }
 
 #[repr(C)]
@@ -89,10 +138,14 @@ struct MediaNdkApi {
     codec_get_output_buffer: unsafe extern "C" fn(*mut AMediaCodec, usize, *mut usize) -> *mut u8,
     codec_release_output_buffer: unsafe extern "C" fn(*mut AMediaCodec, usize, bool) -> i32,
     codec_get_output_format: unsafe extern "C" fn(*mut AMediaCodec) -> *mut AMediaFormat,
+    // Optional API 28+ codec introspection symbols.
+    codec_get_name: Option<unsafe extern "C" fn(*mut AMediaCodec, *mut *mut c_char) -> i32>,
+    codec_release_name: Option<unsafe extern "C" fn(*mut AMediaCodec, *mut c_char)>,
     format_new: unsafe extern "C" fn() -> *mut AMediaFormat,
     format_delete: unsafe extern "C" fn(*mut AMediaFormat) -> i32,
     format_set_string: unsafe extern "C" fn(*mut AMediaFormat, *const c_char, *const c_char),
     format_set_int32: unsafe extern "C" fn(*mut AMediaFormat, *const c_char, i32),
+    format_set_buffer: unsafe extern "C" fn(*mut AMediaFormat, *const c_char, *const c_void, usize),
     format_get_int32: unsafe extern "C" fn(*mut AMediaFormat, *const c_char, *mut i32) -> u8,
 }
 
@@ -103,7 +156,7 @@ fn load_mediandk_api() -> Option<&'static MediaNdkApi> {
         // intentionally retained for process lifetime because the function pointers live in `'static`.
         let handle = unsafe { dlopen(c"libmediandk.so".as_ptr(), RTLD_NOW) };
         if handle.is_null() {
-            warn!("dlopen(libmediandk.so) failed; falling back to OpenH264");
+            log_warn("dlopen(libmediandk.so) failed; falling back to OpenH264");
             return None;
         }
 
@@ -113,11 +166,25 @@ fn load_mediandk_api() -> Option<&'static MediaNdkApi> {
                 // SAFETY: `handle` is a valid dlopen handle and `sym` is NUL-terminated.
                 let ptr = unsafe { dlsym(handle, sym.as_ptr()) };
                 if ptr.is_null() {
-                    warn!(symbol = ?sym, "missing NDK symbol in libmediandk.so");
+                    log_warn(&format!("missing required NDK symbol in libmediandk.so: {sym:?}"));
                     return None;
                 }
                 // SAFETY: `ptr` is non-null and matches the Android NDK C ABI signature `$ty`.
                 unsafe { std::mem::transmute::<*mut c_void, $ty>(ptr) }
+            }};
+        }
+
+        macro_rules! load_opt {
+            ($sym:expr, $ty:ty) => {{
+                let sym: &CStr = $sym;
+                // SAFETY: `handle` is a valid dlopen handle and `sym` is NUL-terminated.
+                let ptr = unsafe { dlsym(handle, sym.as_ptr()) };
+                if ptr.is_null() {
+                    None
+                } else {
+                    // SAFETY: `ptr` is non-null and matches the Android NDK C ABI signature `$ty`.
+                    Some(unsafe { std::mem::transmute::<*mut c_void, $ty>(ptr) })
+                }
             }};
         }
 
@@ -180,6 +247,14 @@ fn load_mediandk_api() -> Option<&'static MediaNdkApi> {
                 c"AMediaCodec_getOutputFormat",
                 unsafe extern "C" fn(*mut AMediaCodec) -> *mut AMediaFormat
             ),
+            codec_get_name: load_opt!(
+                c"AMediaCodec_getName",
+                unsafe extern "C" fn(*mut AMediaCodec, *mut *mut c_char) -> i32
+            ),
+            codec_release_name: load_opt!(
+                c"AMediaCodec_releaseName",
+                unsafe extern "C" fn(*mut AMediaCodec, *mut c_char)
+            ),
             format_new: load_fn!(
                 c"AMediaFormat_new",
                 unsafe extern "C" fn() -> *mut AMediaFormat
@@ -196,6 +271,10 @@ fn load_mediandk_api() -> Option<&'static MediaNdkApi> {
                 c"AMediaFormat_setInt32",
                 unsafe extern "C" fn(*mut AMediaFormat, *const c_char, i32)
             ),
+            format_set_buffer: load_fn!(
+                c"AMediaFormat_setBuffer",
+                unsafe extern "C" fn(*mut AMediaFormat, *const c_char, *const c_void, usize)
+            ),
             format_get_int32: load_fn!(
                 c"AMediaFormat_getInt32",
                 unsafe extern "C" fn(*mut AMediaFormat, *const c_char, *mut i32) -> u8
@@ -203,6 +282,31 @@ fn load_mediandk_api() -> Option<&'static MediaNdkApi> {
         })
     })
     .as_ref()
+}
+
+fn get_codec_name(api: &MediaNdkApi, codec: *mut AMediaCodec) -> Option<String> {
+    let get_name = api.codec_get_name?;
+    let release_name = api.codec_release_name?;
+    let mut name_ptr: *mut c_char = ptr::null_mut();
+    // SAFETY: `codec` is a valid AMediaCodec pointer and `name_ptr` is a valid out-pointer.
+    let status = unsafe { get_name(codec, &mut name_ptr) };
+    if status != AMEDIA_OK || name_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `name_ptr` is a NUL-terminated string owned by MediaCodec until `releaseName`.
+    let name = unsafe { CStr::from_ptr(name_ptr) }
+        .to_string_lossy()
+        .into_owned();
+    // SAFETY: `name_ptr` was allocated by `AMediaCodec_getName` and must be released once.
+    unsafe {
+        release_name(codec, name_ptr);
+    }
+    Some(name)
+}
+
+fn is_platform_software_codec_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("c2.android.") || lower.starts_with("omx.google.")
 }
 
 static REGISTERED: Once = Once::new();
@@ -214,32 +318,65 @@ pub fn ensure_registered() {
     });
 }
 
-fn create_android_h264_decoder(bandwidth_mode: BandwidthMode) -> Option<Box<dyn H264Decoder>> {
-    if matches!(bandwidth_mode, BandwidthMode::HighQuality) {
-        // HighQuality uses AVC444 (`decode_yuv420`), which remains on bundled OpenH264.
+fn create_android_h264_decoder(_bandwidth_mode: BandwidthMode) -> Option<Box<dyn H264Decoder>> {
+    let Some(api) = load_mediandk_api() else {
+        record_h264_fallback(h264_fallback::LIB_MISSING, 0);
         return None;
-    }
+    };
 
-    let api = load_mediandk_api()?;
-    // Probe whether `video/avc` decoder instantiation succeeds on this device.
+    // Probe whether `video/avc` decoder instantiation succeeds and resolves to hardware.
     // SAFETY: `c"video/avc"` is a static NUL-terminated string.
     let probe = unsafe { (api.codec_create_decoder_by_type)(c"video/avc".as_ptr()) };
     if probe.is_null() {
-        warn!("AMediaCodec_createDecoderByType(video/avc) returned null; falling back to OpenH264");
+        log_warn("AMediaCodec_createDecoderByType(video/avc) returned null; falling back to OpenH264");
+        record_h264_fallback(h264_fallback::CREATE_FAILED, 0);
         return None;
     }
+
+    let codec_name = get_codec_name(api, probe);
     // SAFETY: `probe` was just created and never started, so only delete is required.
     unsafe {
         let _ = (api.codec_delete)(probe);
     }
 
-    info!("using Android MediaCodec H.264 hardware decoder for AVC420");
+    if let Some(name) = codec_name {
+        if is_platform_software_codec_name(&name) {
+            log_warn(&format!(
+                "MediaCodec resolved to software codec {name}, falling back to OpenH264"
+            ));
+            record_h264_fallback(h264_fallback::PLATFORM_SW_CODEC, 0);
+            return None;
+        }
+        log_info(&format!("MediaCodec probe created: {name}"));
+    } else {
+        log_info("MediaCodec probe created (codec name unavailable on this API level)");
+    }
+
     Some(Box::new(AndroidH264Decoder::new(api)))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum YuvLayout {
+    Nv12,
+    I420,
+}
+
+fn classify_color_format(color_format: i32) -> Option<YuvLayout> {
+    match color_format {
+        COLOR_FORMAT_YUV420_SEMI_PLANAR
+        | COLOR_FORMAT_YUV420_PACKED_SEMI_PLANAR
+        | QOMX_COLOR_FORMAT_YUV420_PACKED_SEMI_PLANAR_32M
+        | QOMX_COLOR_FORMAT_YUV420_PACKED_SEMI_PLANAR_32M_MULTI_VIEW
+        | COLOR_FORMAT_YUV420_FLEXIBLE => Some(YuvLayout::Nv12),
+        COLOR_FORMAT_YUV420_PLANAR | COLOR_FORMAT_YUV420_PACKED_PLANAR => Some(YuvLayout::I420),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OutputFormat {
     color_format: i32,
+    layout: YuvLayout,
     stride: usize,
     slice_height: usize,
     crop_left: usize,
@@ -255,50 +392,80 @@ fn format_get_i32(api: &MediaNdkApi, format: *mut AMediaFormat, key: &CStr) -> O
     if ok != 0 { Some(value) } else { None }
 }
 
-fn parse_output_format(api: &MediaNdkApi, format: *mut AMediaFormat) -> Result<OutputFormat, &'static str> {
-    let color_format =
-        format_get_i32(api, format, c"color-format").ok_or("missing MediaCodec color-format")?;
-    if color_format != COLOR_FORMAT_YUV420_PLANAR && color_format != COLOR_FORMAT_YUV420_SEMI_PLANAR
-    {
-        return Err("unsupported MediaCodec YUV color format");
-    }
+fn parse_output_format(
+    api: &MediaNdkApi,
+    format: *mut AMediaFormat,
+) -> Result<OutputFormat, (u64, u64, &'static str)> {
+    let color_format = format_get_i32(api, format, c"color-format")
+        .ok_or((h264_fallback::CODEC_ERROR, 0, "missing MediaCodec color-format"))?;
+    let color_detail = color_format as u32 as u64;
 
-    let width = format_get_i32(api, format, c"width")
+    let raw_width = format_get_i32(api, format, c"width");
+    let raw_height = format_get_i32(api, format, c"height");
+    let raw_stride = format_get_i32(api, format, c"stride");
+    let raw_slice_height = format_get_i32(api, format, c"slice-height");
+    let raw_crop_left = format_get_i32(api, format, c"crop-left");
+    let raw_crop_top = format_get_i32(api, format, c"crop-top");
+    let raw_crop_right = format_get_i32(api, format, c"crop-right");
+    let raw_crop_bottom = format_get_i32(api, format, c"crop-bottom");
+
+    log_info(&format!(
+        "MediaCodec output format: color-format=0x{:08x} ({color_format}) width={raw_width:?} height={raw_height:?} stride={raw_stride:?} slice-height={raw_slice_height:?} crop=({raw_crop_left:?},{raw_crop_top:?},{raw_crop_right:?},{raw_crop_bottom:?})",
+        color_format as u32
+    ));
+
+    let layout = classify_color_format(color_format).ok_or((
+        h264_fallback::UNSUPPORTED_COLOR_FORMAT,
+        color_detail,
+        "unsupported MediaCodec YUV color format",
+    ))?;
+
+    let width = raw_width
         .and_then(|v| usize::try_from(v).ok())
         .filter(|&v| v > 0)
-        .ok_or("invalid MediaCodec output width")?;
-    let height = format_get_i32(api, format, c"height")
+        .ok_or((
+            h264_fallback::CODEC_ERROR,
+            color_detail,
+            "invalid MediaCodec output width",
+        ))?;
+    let height = raw_height
         .and_then(|v| usize::try_from(v).ok())
         .filter(|&v| v > 0)
-        .ok_or("invalid MediaCodec output height")?;
+        .ok_or((
+            h264_fallback::CODEC_ERROR,
+            color_detail,
+            "invalid MediaCodec output height",
+        ))?;
 
     let (crop_left, crop_top, out_w, out_h) = match (
-        format_get_i32(api, format, c"crop-left"),
-        format_get_i32(api, format, c"crop-top"),
-        format_get_i32(api, format, c"crop-right"),
-        format_get_i32(api, format, c"crop-bottom"),
+        raw_crop_left,
+        raw_crop_top,
+        raw_crop_right,
+        raw_crop_bottom,
     ) {
         (Some(cl), Some(ct), Some(cr), Some(cb)) if cl >= 0 && ct >= 0 && cr >= cl && cb >= ct => {
             let w = usize::try_from(i64::from(cr) - i64::from(cl) + 1)
-                .map_err(|_| "invalid crop width")?;
+                .map_err(|_| (h264_fallback::CODEC_ERROR, color_detail, "invalid crop width"))?;
             let h = usize::try_from(i64::from(cb) - i64::from(ct) + 1)
-                .map_err(|_| "invalid crop height")?;
+                .map_err(|_| (h264_fallback::CODEC_ERROR, color_detail, "invalid crop height"))?;
             (cl as usize, ct as usize, w, h)
         }
         _ => (0, 0, width, height),
     };
 
-    let min_w = crop_left
-        .checked_add(out_w)
-        .ok_or("MediaCodec crop width overflow")?;
-    let min_h = crop_top
-        .checked_add(out_h)
-        .ok_or("MediaCodec crop height overflow")?;
+    let min_w = crop_left.checked_add(out_w).ok_or((
+        h264_fallback::CODEC_ERROR,
+        color_detail,
+        "MediaCodec crop width overflow",
+    ))?;
+    let min_h = crop_top.checked_add(out_h).ok_or((
+        h264_fallback::CODEC_ERROR,
+        color_detail,
+        "MediaCodec crop height overflow",
+    ))?;
 
-    let reported_stride = format_get_i32(api, format, c"stride")
-        .and_then(|v| usize::try_from(v).ok())
-        .unwrap_or(0);
-    let reported_slice_height = format_get_i32(api, format, c"slice-height")
+    let reported_stride = raw_stride.and_then(|v| usize::try_from(v).ok()).unwrap_or(0);
+    let reported_slice_height = raw_slice_height
         .and_then(|v| usize::try_from(v).ok())
         .unwrap_or(0);
 
@@ -307,6 +474,7 @@ fn parse_output_format(api: &MediaNdkApi, format: *mut AMediaFormat) -> Result<O
 
     Ok(OutputFormat {
         color_format,
+        layout,
         stride,
         slice_height,
         crop_left,
@@ -316,16 +484,39 @@ fn parse_output_format(api: &MediaNdkApi, format: *mut AMediaFormat) -> Result<O
     })
 }
 
+enum CodecStartError {
+    CreateFailed,
+    PlatformSoftware,
+    ConfigureFailed(i32),
+}
+
 fn try_create_and_start_codec(
     api: &MediaNdkApi,
     width: i32,
     height: i32,
     color_format: i32,
-) -> Option<*mut AMediaCodec> {
+    low_latency: bool,
+    csd_0: Option<&[u8]>,
+    csd_1: Option<&[u8]>,
+) -> Result<*mut AMediaCodec, CodecStartError> {
     // SAFETY: Static C string literal.
     let codec = unsafe { (api.codec_create_decoder_by_type)(c"video/avc".as_ptr()) };
     if codec.is_null() {
-        return None;
+        return Err(CodecStartError::CreateFailed);
+    }
+
+    let codec_name = get_codec_name(api, codec);
+    if let Some(ref name) = codec_name
+        && is_platform_software_codec_name(name)
+    {
+        log_warn(&format!(
+            "MediaCodec resolved to software codec {name}, falling back to OpenH264"
+        ));
+        // SAFETY: `codec` was never started.
+        unsafe {
+            let _ = (api.codec_delete)(codec);
+        }
+        return Err(CodecStartError::PlatformSoftware);
     }
 
     // SAFETY: Constructor takes no arguments.
@@ -335,18 +526,51 @@ fn try_create_and_start_codec(
         unsafe {
             let _ = (api.codec_delete)(codec);
         }
-        return None;
+        return Err(CodecStartError::ConfigureFailed(0));
     }
 
-    // SAFETY: `format` is valid and all keys/values are static NUL-terminated strings or i32.
+    // SAFETY: `format` is valid and all keys/values are static NUL-terminated strings, i32s,
+    // or valid byte slices copied by `AMediaFormat_setBuffer`.
     unsafe {
         (api.format_set_string)(format, c"mime".as_ptr(), c"video/avc".as_ptr());
         (api.format_set_int32)(format, c"width".as_ptr(), width);
         (api.format_set_int32)(format, c"height".as_ptr(), height);
         (api.format_set_int32)(format, c"color-format".as_ptr(), color_format);
-        (api.format_set_int32)(format, c"low-latency".as_ptr(), 1);
-        (api.format_set_int32)(format, c"priority".as_ptr(), 0);
-        (api.format_set_int32)(format, c"operating-rate".as_ptr(), 120);
+        if let Some(sps) = csd_0
+            && !sps.is_empty()
+        {
+            (api.format_set_buffer)(
+                format,
+                c"csd-0".as_ptr(),
+                sps.as_ptr().cast::<c_void>(),
+                sps.len(),
+            );
+        }
+        if let Some(pps) = csd_1
+            && !pps.is_empty()
+        {
+            (api.format_set_buffer)(
+                format,
+                c"csd-1".as_ptr(),
+                pps.as_ptr().cast::<c_void>(),
+                pps.len(),
+            );
+        }
+        if low_latency {
+            (api.format_set_int32)(format, c"low-latency".as_ptr(), 1);
+            (api.format_set_int32)(
+                format,
+                c"vendor.qti-ext-dec-low-latency.enable".as_ptr(),
+                1,
+            );
+            (api.format_set_int32)(format, c"vendor.low-latency.enable".as_ptr(), 1);
+            (api.format_set_int32)(
+                format,
+                c"vendor.rtc-ext-dec-low-latency.enable".as_ptr(),
+                1,
+            );
+            (api.format_set_int32)(format, c"priority".as_ptr(), 0);
+        }
     }
 
     // SAFETY: `codec` and `format` are valid; null surface/crypto selects CPU ByteBuffer output.
@@ -357,24 +581,39 @@ fn try_create_and_start_codec(
         let _ = (api.format_delete)(format);
     }
     if cfg_status != AMEDIA_OK {
+        log_warn(&format!(
+            "AMediaCodec_configure failed: status={cfg_status} size={width}x{height} color_format=0x{:08x} low_latency={low_latency}",
+            color_format as u32
+        ));
         // SAFETY: `codec` was never started.
         unsafe {
             let _ = (api.codec_delete)(codec);
         }
-        return None;
+        return Err(CodecStartError::ConfigureFailed(cfg_status));
     }
 
     // SAFETY: `codec` was configured successfully.
     let start_status = unsafe { (api.codec_start)(codec) };
     if start_status != AMEDIA_OK {
+        log_warn(&format!(
+            "AMediaCodec_start failed: status={start_status} size={width}x{height} color_format=0x{:08x} low_latency={low_latency}",
+            color_format as u32
+        ));
         // SAFETY: `start` failed so codec is not running; delete only.
         unsafe {
             let _ = (api.codec_delete)(codec);
         }
-        return None;
+        return Err(CodecStartError::ConfigureFailed(start_status));
     }
 
-    Some(codec)
+    let name_display = codec_name.as_deref().unwrap_or("<unknown>");
+    log_info(&format!(
+        "MediaCodec created: {name_display} ({width}x{height}, color_format=0x{:08x}, low_latency={low_latency}, csd0={}, csd1={})",
+        color_format as u32,
+        csd_0.is_some(),
+        csd_1.is_some(),
+    ));
+    Ok(codec)
 }
 
 struct AndroidH264Decoder {
@@ -391,6 +630,7 @@ struct AndroidH264Decoder {
     first_frame_pending: bool,
     consecutive_timeouts: u32,
     fallback: Option<Box<dyn H264Decoder>>,
+    fallback_info: Option<(u64, u64)>,
 }
 
 // SAFETY: `AndroidH264Decoder` owns its `*mut AMediaCodec` handle exclusively and all mutations
@@ -418,6 +658,7 @@ impl AndroidH264Decoder {
             first_frame_pending: true,
             consecutive_timeouts: 0,
             fallback: None,
+            fallback_info: None,
         }
     }
 
@@ -434,33 +675,83 @@ impl AndroidH264Decoder {
         self.first_frame_pending = true;
     }
 
-    fn configure_codec(&mut self, width: u32, height: u32) -> Result<(), &'static str> {
+    fn configure_codec(&mut self, width: u32, height: u32) -> Result<(), (u64, u64, &'static str)> {
         self.destroy_codec();
-        let w = i32::try_from(width).map_err(|_| "SPS width exceeds i32")?;
-        let h = i32::try_from(height).map_err(|_| "SPS height exceeds i32")?;
+        let w = i32::try_from(width)
+            .map_err(|_| (h264_fallback::SPS_PARSE_FAILED, 0, "SPS width exceeds i32"))?;
+        let h = i32::try_from(height)
+            .map_err(|_| (h264_fallback::SPS_PARSE_FAILED, 0, "SPS height exceeds i32"))?;
         if w <= 0 || h <= 0 {
-            return Err("SPS dimensions must be positive");
+            return Err((
+                h264_fallback::SPS_PARSE_FAILED,
+                0,
+                "SPS dimensions must be positive",
+            ));
         }
 
-        let codec = try_create_and_start_codec(self.api, w, h, COLOR_FORMAT_YUV420_FLEXIBLE)
-            .or_else(|| {
-                try_create_and_start_codec(self.api, w, h, COLOR_FORMAT_YUV420_SEMI_PLANAR)
-            })
-            .ok_or("failed to configure/start MediaCodec video/avc decoder")?;
+        let csd_0 = self.cached_sps.as_deref();
+        let csd_1 = self.cached_pps.as_deref();
+        let mut last_status: i32 = 0;
 
-        self.codec = Some(codec);
-        self.configured_size = Some((width, height));
-        self.output_format = None;
-        self.first_frame_pending = true;
-        self.consecutive_timeouts = 0;
-        Ok(())
+        for color_format in CANDIDATE_COLOR_FORMATS {
+            for low_latency in [true, false] {
+                match try_create_and_start_codec(
+                    self.api,
+                    w,
+                    h,
+                    color_format,
+                    low_latency,
+                    csd_0,
+                    csd_1,
+                ) {
+                    Ok(codec) => {
+                        self.codec = Some(codec);
+                        self.configured_size = Some((width, height));
+                        self.output_format = None;
+                        self.first_frame_pending = true;
+                        self.consecutive_timeouts = 0;
+                        return Ok(());
+                    }
+                    Err(CodecStartError::CreateFailed) => {
+                        return Err((
+                            h264_fallback::CREATE_FAILED,
+                            0,
+                            "AMediaCodec_createDecoderByType returned null",
+                        ));
+                    }
+                    Err(CodecStartError::PlatformSoftware) => {
+                        return Err((
+                            h264_fallback::PLATFORM_SW_CODEC,
+                            0,
+                            "MediaCodec resolved to platform software codec",
+                        ));
+                    }
+                    Err(CodecStartError::ConfigureFailed(status)) => {
+                        last_status = status;
+                    }
+                }
+            }
+        }
+
+        Err((
+            h264_fallback::CONFIGURE_FAILED,
+            last_status as u32 as u64,
+            "failed to configure/start MediaCodec video/avc decoder",
+        ))
     }
 
-    fn query_output_format(&mut self, codec: *mut AMediaCodec) -> Result<OutputFormat, &'static str> {
+    fn query_output_format(
+        &mut self,
+        codec: *mut AMediaCodec,
+    ) -> Result<OutputFormat, (u64, u64, &'static str)> {
         // SAFETY: `codec` is started and valid.
         let fmt_ptr = unsafe { (self.api.codec_get_output_format)(codec) };
         if fmt_ptr.is_null() {
-            return Err("AMediaCodec_getOutputFormat returned null");
+            return Err((
+                h264_fallback::CODEC_ERROR,
+                0,
+                "AMediaCodec_getOutputFormat returned null",
+            ));
         }
         let parsed = parse_output_format(self.api, fmt_ptr);
         // SAFETY: `fmt_ptr` was returned by `AMediaCodec_getOutputFormat` and must be deleted.
@@ -486,6 +777,7 @@ impl AndroidH264Decoder {
         }
         if idx < 0 {
             return Err(QueueInputFailure::Fatal(
+                idx as i32 as u32 as u64,
                 "AMediaCodec_dequeueInputBuffer failed",
             ));
         }
@@ -501,6 +793,7 @@ impl AndroidH264Decoder {
             unsafe { (self.api.codec_get_input_buffer)(codec, idx as usize, &mut buf_size) };
         if buf_ptr.is_null() || buf_size < input.len() {
             return Err(QueueInputFailure::Fatal(
+                0,
                 "MediaCodec input buffer null or smaller than H.264 packet",
             ));
         }
@@ -524,46 +817,58 @@ impl AndroidH264Decoder {
         };
         if status != AMEDIA_OK {
             return Err(QueueInputFailure::Fatal(
+                status as u32 as u64,
                 "AMediaCodec_queueInputBuffer failed",
             ));
         }
         Ok(pts.min(i64::MAX as u64) as i64)
     }
 
-    fn handle_output_timeout(
+    #[allow(clippy::too_many_arguments)]
+    fn handle_output_timeout<T>(
         &mut self,
         timeout_msg: &'static str,
-        downgrade_reason: &'static str,
+        downgrade_msg: &'static str,
+        detail: u64,
         from_avc: bool,
         raw_data: &[u8],
         has_sps: bool,
         has_pps: bool,
-    ) -> DecoderResult<DecodedFrame> {
+        sw_decode: fn(&mut dyn H264Decoder, &[u8]) -> DecoderResult<T>,
+    ) -> DecoderResult<T> {
         self.consecutive_timeouts += 1;
         if self.consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS {
             return self.downgrade_and_decode(
-                downgrade_reason,
+                h264_fallback::OUTPUT_TIMEOUT,
+                detail,
+                downgrade_msg,
                 from_avc,
                 raw_data,
                 has_sps,
                 has_pps,
+                sw_decode,
             );
         }
         Err(DecoderError::msg(timeout_msg))
     }
 
-    fn downgrade_and_decode(
+    #[allow(clippy::too_many_arguments)]
+    fn downgrade_and_decode<T>(
         &mut self,
-        reason: &str,
+        fallback_reason: u64,
+        detail: u64,
+        reason_msg: &str,
         from_avc: bool,
         raw_data: &[u8],
         has_sps: bool,
         has_pps: bool,
-    ) -> DecoderResult<DecodedFrame> {
-        warn!(
-            reason,
-            "Android MediaCodec H.264 decoder downgrading permanently to OpenH264"
-        );
+        sw_decode: fn(&mut dyn H264Decoder, &[u8]) -> DecoderResult<T>,
+    ) -> DecoderResult<T> {
+        log_warn(&format!(
+            "Android MediaCodec H.264 decoder downgrading permanently to OpenH264: reason={fallback_reason} detail=0x{detail:x} ({reason_msg})"
+        ));
+        record_h264_fallback(fallback_reason, detail);
+        self.fallback_info = Some((fallback_reason, detail));
         self.destroy_codec();
 
         let mut sw = create_software_h264_decoder()?;
@@ -585,21 +890,24 @@ impl AndroidH264Decoder {
         };
         self.fallback_seed_buf.extend_from_slice(packet);
 
-        let result = sw.decode(&self.fallback_seed_buf);
+        let result = sw_decode(sw.as_mut(), &self.fallback_seed_buf);
         self.fallback = Some(sw);
         result
     }
-}
 
-enum QueueInputFailure {
-    Busy,
-    Fatal(&'static str),
-}
-
-impl H264Decoder for AndroidH264Decoder {
-    fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+    fn decode_mediacodec_picture<T>(
+        &mut self,
+        data: &[u8],
+        convert: impl FnOnce(&[u8], OutputFormat) -> Result<T, (u64, u64, &'static str)>,
+        sw_decode: fn(&mut dyn H264Decoder, &[u8]) -> DecoderResult<T>,
+    ) -> DecoderResult<T> {
         if let Some(ref mut sw) = self.fallback {
-            return sw.decode(data);
+            if let Some((reason, detail)) = self.fallback_info {
+                record_h264_fallback(reason, detail);
+            } else {
+                record_h264_backend(h264_backend::BUNDLED_SOFTWARE);
+            }
+            return sw_decode(sw.as_mut(), data);
         }
         if data.is_empty() {
             return Err(DecoderError::msg("empty H.264 packet"));
@@ -653,19 +961,24 @@ impl H264Decoder for AndroidH264Decoder {
 
         if sps_parse_failed {
             return self.downgrade_and_decode(
+                h264_fallback::SPS_PARSE_FAILED,
+                0,
                 "failed to parse H.264 SPS dimensions",
                 from_avc,
                 data,
                 has_sps,
                 has_pps,
+                sw_decode,
             );
         }
 
         if let Some(dims) = new_sps_dims
             && (self.configured_size != Some(dims) || self.codec.is_none())
-            && let Err(reason) = self.configure_codec(dims.0, dims.1)
+            && let Err((reason, detail, msg)) = self.configure_codec(dims.0, dims.1)
         {
-            return self.downgrade_and_decode(reason, from_avc, data, has_sps, has_pps);
+            return self.downgrade_and_decode(
+                reason, detail, msg, from_avc, data, has_sps, has_pps, sw_decode,
+            );
         }
 
         let Some(codec) = self.codec else {
@@ -676,14 +989,23 @@ impl H264Decoder for AndroidH264Decoder {
 
         if !scan.has_vcl_slice {
             if (has_sps || has_pps)
-                && let Err(QueueInputFailure::Fatal(reason)) = self.queue_input_packet(
+                && let Err(QueueInputFailure::Fatal(detail, msg)) = self.queue_input_packet(
                     codec,
                     from_avc,
                     data,
                     AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG,
                 )
             {
-                return self.downgrade_and_decode(reason, from_avc, data, has_sps, has_pps);
+                return self.downgrade_and_decode(
+                    h264_fallback::CODEC_ERROR,
+                    detail,
+                    msg,
+                    from_avc,
+                    data,
+                    has_sps,
+                    has_pps,
+                    sw_decode,
+                );
             }
             return Err(DecoderError::msg(
                 "H.264 codec config packet without video slice",
@@ -696,17 +1018,29 @@ impl H264Decoder for AndroidH264Decoder {
                 self.consecutive_timeouts += 1;
                 if self.consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS {
                     return self.downgrade_and_decode(
+                        h264_fallback::OUTPUT_TIMEOUT,
+                        1,
                         "MediaCodec input buffer repeatedly busy",
                         from_avc,
                         data,
                         has_sps,
                         has_pps,
+                        sw_decode,
                     );
                 }
                 return Err(DecoderError::msg("MediaCodec input buffer busy"));
             }
-            Err(QueueInputFailure::Fatal(reason)) => {
-                return self.downgrade_and_decode(reason, from_avc, data, has_sps, has_pps);
+            Err(QueueInputFailure::Fatal(detail, msg)) => {
+                return self.downgrade_and_decode(
+                    h264_fallback::CODEC_ERROR,
+                    detail,
+                    msg,
+                    from_avc,
+                    data,
+                    has_sps,
+                    has_pps,
+                    sw_decode,
+                );
             }
         };
 
@@ -717,7 +1051,7 @@ impl H264Decoder for AndroidH264Decoder {
         };
         let deadline = Instant::now() + budget;
 
-        loop {
+        let (out_idx, info) = loop {
             let remaining_us = deadline
                 .saturating_duration_since(Instant::now())
                 .as_micros()
@@ -728,8 +1062,10 @@ impl H264Decoder for AndroidH264Decoder {
                 unsafe { (self.api.codec_dequeue_output_buffer)(codec, &mut info, remaining_us) };
 
             if status == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED {
-                if let Err(reason) = self.query_output_format(codec) {
-                    return self.downgrade_and_decode(reason, from_avc, data, has_sps, has_pps);
+                if let Err((reason, detail, msg)) = self.query_output_format(codec) {
+                    return self.downgrade_and_decode(
+                        reason, detail, msg, from_avc, data, has_sps, has_pps, sw_decode,
+                    );
                 }
                 continue;
             }
@@ -743,19 +1079,24 @@ impl H264Decoder for AndroidH264Decoder {
                 return self.handle_output_timeout(
                     "MediaCodec output buffer timed out",
                     "MediaCodec exceeded consecutive synchronous output timeouts",
+                    2,
                     from_avc,
                     data,
                     has_sps,
                     has_pps,
+                    sw_decode,
                 );
             }
             if status < 0 {
                 return self.downgrade_and_decode(
+                    h264_fallback::CODEC_ERROR,
+                    status as i32 as u32 as u64,
                     "AMediaCodec_dequeueOutputBuffer returned error",
                     from_avc,
                     data,
                     has_sps,
                     has_pps,
+                    sw_decode,
                 );
             }
 
@@ -772,10 +1113,12 @@ impl H264Decoder for AndroidH264Decoder {
                 return self.handle_output_timeout(
                     "MediaCodec produced no picture",
                     "MediaCodec produced no decoded frame within timeout",
+                    3,
                     from_avc,
                     data,
                     has_sps,
                     has_pps,
+                    sw_decode,
                 );
             }
 
@@ -792,68 +1135,109 @@ impl H264Decoder for AndroidH264Decoder {
                 return self.handle_output_timeout(
                     "MediaCodec output buffer lagged behind expected PTS",
                     "MediaCodec stayed lagged behind expected PTS within output budget",
+                    4,
                     from_avc,
                     data,
                     has_sps,
                     has_pps,
+                    sw_decode,
                 );
             }
 
-            let format_result = match self.output_format {
-                Some(fmt) => Ok(fmt),
-                None => self.query_output_format(codec),
-            };
+            break (out_idx, info);
+        };
 
-            let mut buf_cap: usize = 0;
-            // SAFETY: `out_idx` was dequeued and remains valid until `releaseOutputBuffer`.
-            let buf_ptr =
-                unsafe { (self.api.codec_get_output_buffer)(codec, out_idx, &mut buf_cap) };
+        let format_result = match self.output_format {
+            Some(fmt) => Ok(fmt),
+            None => self.query_output_format(codec),
+        };
 
-            let convert_result: Result<DecodedFrame, &'static str> = (|| {
-                let fmt = format_result?;
-                if buf_ptr.is_null() {
-                    return Err("AMediaCodec_getOutputBuffer returned null");
-                }
-                let offset =
-                    usize::try_from(info.offset).map_err(|_| "negative MediaCodec buffer offset")?;
-                let size =
-                    usize::try_from(info.size).map_err(|_| "negative MediaCodec buffer size")?;
-                let end = offset
-                    .checked_add(size)
-                    .ok_or("MediaCodec buffer range overflow")?;
-                if end > buf_cap {
-                    return Err("MediaCodec buffer info exceeds buffer capacity");
-                }
-                // SAFETY: `buf_ptr` is valid for `buf_cap >= offset + size` bytes until release.
-                let slice = unsafe { std::slice::from_raw_parts(buf_ptr.add(offset), size) };
-                convert_yuv_to_rgba(slice, fmt)
-            })();
+        let mut buf_cap: usize = 0;
+        // SAFETY: `out_idx` was dequeued and remains valid until `releaseOutputBuffer`.
+        let buf_ptr = unsafe { (self.api.codec_get_output_buffer)(codec, out_idx, &mut buf_cap) };
 
-            // SAFETY: Every dequeued output buffer MUST be released before returning or stopping.
-            let release_status =
-                unsafe { (self.api.codec_release_output_buffer)(codec, out_idx, false) };
-            if release_status != AMEDIA_OK {
-                warn!(
-                    status = release_status,
-                    "AMediaCodec_releaseOutputBuffer returned non-OK status"
-                );
+        let convert_result: Result<T, (u64, u64, &'static str)> = (|| {
+            let fmt = format_result?;
+            let cf_detail = fmt.color_format as u32 as u64;
+            if buf_ptr.is_null() {
+                return Err((
+                    h264_fallback::CODEC_ERROR,
+                    cf_detail,
+                    "AMediaCodec_getOutputBuffer returned null",
+                ));
             }
-
-            match convert_result {
-                Ok(frame) => {
-                    self.first_frame_pending = false;
-                    self.consecutive_timeouts = 0;
-                    return Ok(frame);
-                }
-                Err(reason) => {
-                    return self.downgrade_and_decode(reason, from_avc, data, has_sps, has_pps);
-                }
+            let offset = usize::try_from(info.offset).map_err(|_| {
+                (
+                    h264_fallback::CODEC_ERROR,
+                    cf_detail,
+                    "negative MediaCodec buffer offset",
+                )
+            })?;
+            let size = usize::try_from(info.size).map_err(|_| {
+                (
+                    h264_fallback::CODEC_ERROR,
+                    cf_detail,
+                    "negative MediaCodec buffer size",
+                )
+            })?;
+            let end = offset.checked_add(size).ok_or((
+                h264_fallback::CODEC_ERROR,
+                cf_detail,
+                "MediaCodec buffer range overflow",
+            ))?;
+            if end > buf_cap {
+                return Err((
+                    h264_fallback::CODEC_ERROR,
+                    cf_detail,
+                    "MediaCodec buffer info exceeds buffer capacity",
+                ));
             }
+            // SAFETY: `buf_ptr` is valid for `buf_cap >= offset + size` bytes until release.
+            let slice = unsafe { std::slice::from_raw_parts(buf_ptr.add(offset), size) };
+            convert(slice, fmt)
+        })();
+
+        // SAFETY: Every dequeued output buffer MUST be released before returning or stopping.
+        let release_status =
+            unsafe { (self.api.codec_release_output_buffer)(codec, out_idx, false) };
+        if release_status != AMEDIA_OK {
+            log_warn(&format!(
+                "AMediaCodec_releaseOutputBuffer returned non-OK status: {release_status}"
+            ));
         }
+
+        match convert_result {
+            Ok(output) => {
+                self.first_frame_pending = false;
+                self.consecutive_timeouts = 0;
+                record_h264_backend(h264_backend::HARDWARE);
+                Ok(output)
+            }
+            Err((reason, detail, msg)) => self.downgrade_and_decode(
+                reason, detail, msg, from_avc, data, has_sps, has_pps, sw_decode,
+            ),
+        }
+    }
+}
+
+enum QueueInputFailure {
+    Busy,
+    Fatal(u64, &'static str),
+}
+
+impl H264Decoder for AndroidH264Decoder {
+    fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+        self.decode_mediacodec_picture(data, convert_yuv_to_rgba, |sw, packet| sw.decode(packet))
+    }
+
+    fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
+        self.decode_mediacodec_picture(data, convert_yuv_to_yuv420_frame, |sw, packet| {
+            sw.decode_yuv420(packet)
+        })
     }
 
     fn supports_yuv420(&self) -> bool {
-        false
+        true
     }
 
     fn reset(&mut self) {
@@ -869,7 +1253,7 @@ impl H264Decoder for AndroidH264Decoder {
 }
 
 // ============================================================================
-// Color Conversion: I420 (19) & NV12 (21) -> RGBA8888 (MS-RDPEGFX 3.3.8.3.1)
+// Color Conversion: NV12 & I420 -> RGBA8888 (MS-RDPEGFX 3.3.8.3.1) & Yuv420Frame
 // ============================================================================
 
 #[inline(always)]
@@ -877,55 +1261,154 @@ fn clamp_u8(value: i32) -> u8 {
     value.clamp(0, 255) as u8
 }
 
-/// Converts a MediaCodec I420 or NV12 output buffer to tightly packed RGBA8888 using
-/// MS-RDPEGFX 3.3.8.3.1 BT.709 full-range integer fixed-point coefficients (matching `avc444.rs`).
-fn convert_yuv_to_rgba(data: &[u8], fmt: OutputFormat) -> Result<DecodedFrame, &'static str> {
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn convert_8px_yuv_to_rgba_neon(
+    y_ptr: *const u8,
+    u_dup: std::arch::aarch64::uint8x8_t,
+    v_dup: std::arch::aarch64::uint8x8_t,
+    dst_ptr: *mut u8,
+) {
+    use std::arch::aarch64::{
+        uint8x8x4_t, vcombine_s16, vdup_n_u8, vdupq_n_s16, vget_high_s16, vget_low_s16, vld1_u8,
+        vmlal_n_s16, vmovl_u8, vqmovun_s16, vreinterpretq_s16_u16, vshll_n_s16, vshrn_n_s32,
+        vst4_u8, vsubq_s16,
+    };
+
+    // SAFETY: Caller guarantees `y_ptr` is valid for 8 readable bytes and `dst_ptr` is valid for
+    // 32 writable bytes (8 RGBA pixels). Bit-exact MS-RDPEGFX 3.3.8.3.1 BT.709 full-range math.
+    unsafe {
+        let y_u8 = vld1_u8(y_ptr);
+        let y_s16 = vreinterpretq_s16_u16(vmovl_u8(y_u8));
+        let bias = vdupq_n_s16(128);
+        let u_s16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(u_dup)), bias);
+        let v_s16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(v_dup)), bias);
+
+        let luma_lo = vshll_n_s16::<8>(vget_low_s16(y_s16));
+        let u_lo = vget_low_s16(u_s16);
+        let v_lo = vget_low_s16(v_s16);
+        let r_lo = vshrn_n_s32::<8>(vmlal_n_s16(luma_lo, v_lo, 403));
+        let g_lo = vshrn_n_s32::<8>(vmlal_n_s16(vmlal_n_s16(luma_lo, u_lo, -48), v_lo, -120));
+        let b_lo = vshrn_n_s32::<8>(vmlal_n_s16(luma_lo, u_lo, 475));
+
+        let luma_hi = vshll_n_s16::<8>(vget_high_s16(y_s16));
+        let u_hi = vget_high_s16(u_s16);
+        let v_hi = vget_high_s16(v_s16);
+        let r_hi = vshrn_n_s32::<8>(vmlal_n_s16(luma_hi, v_hi, 403));
+        let g_hi = vshrn_n_s32::<8>(vmlal_n_s16(vmlal_n_s16(luma_hi, u_hi, -48), v_hi, -120));
+        let b_hi = vshrn_n_s32::<8>(vmlal_n_s16(luma_hi, u_hi, 475));
+
+        let r_u8 = vqmovun_s16(vcombine_s16(r_lo, r_hi));
+        let g_u8 = vqmovun_s16(vcombine_s16(g_lo, g_hi));
+        let b_u8 = vqmovun_s16(vcombine_s16(b_lo, b_hi));
+        let a_u8 = vdup_n_u8(0xFF);
+
+        vst4_u8(dst_ptr, uint8x8x4_t(r_u8, g_u8, b_u8, a_u8));
+    }
+}
+
+fn validate_yuv_bounds(
+    data_len: usize,
+    fmt: OutputFormat,
+) -> Result<(usize, usize, usize), (u64, u64, &'static str)> {
+    let cf_detail = fmt.color_format as u32 as u64;
     if fmt.out_w == 0 || fmt.out_h == 0 {
-        return Err("empty MediaCodec output dimensions");
+        return Err((
+            h264_fallback::CODEC_ERROR,
+            cf_detail,
+            "empty MediaCodec output dimensions",
+        ));
     }
-    let out_w_u32 = u32::try_from(fmt.out_w).map_err(|_| "output width exceeds u32")?;
-    let out_h_u32 = u32::try_from(fmt.out_h).map_err(|_| "output height exceeds u32")?;
-
-    let end_x = fmt
-        .crop_left
-        .checked_add(fmt.out_w)
-        .ok_or("crop_left + out_w overflow")?;
-    let end_y = fmt
-        .crop_top
-        .checked_add(fmt.out_h)
-        .ok_or("crop_top + out_h overflow")?;
+    let end_x = fmt.crop_left.checked_add(fmt.out_w).ok_or((
+        h264_fallback::CODEC_ERROR,
+        cf_detail,
+        "crop_left + out_w overflow",
+    ))?;
+    let end_y = fmt.crop_top.checked_add(fmt.out_h).ok_or((
+        h264_fallback::CODEC_ERROR,
+        cf_detail,
+        "crop_top + out_h overflow",
+    ))?;
     if end_x > fmt.stride || end_y > fmt.slice_height {
-        return Err("MediaCodec crop rectangle exceeds stride/slice-height");
+        return Err((
+            h264_fallback::CODEC_ERROR,
+            cf_detail,
+            "MediaCodec crop rectangle exceeds stride/slice-height",
+        ));
     }
-
-    let y_plane_size = fmt
-        .stride
-        .checked_mul(fmt.slice_height)
-        .ok_or("Y plane size overflow")?;
+    let y_plane_size = fmt.stride.checked_mul(fmt.slice_height).ok_or((
+        h264_fallback::CODEC_ERROR,
+        cf_detail,
+        "Y plane size overflow",
+    ))?;
+    if y_plane_size > data_len {
+        return Err((
+            h264_fallback::CODEC_ERROR,
+            cf_detail,
+            "MediaCodec output buffer shorter than Y plane",
+        ));
+    }
     let max_uv_row = (end_y - 1) >> 1;
     let max_uv_col = (end_x - 1) >> 1;
+    Ok((y_plane_size, max_uv_row, max_uv_col))
+}
+
+/// Converts a MediaCodec I420 or NV12 output buffer to tightly packed RGBA8888 using
+/// MS-RDPEGFX 3.3.8.3.1 BT.709 full-range integer fixed-point coefficients (matching `avc444.rs`).
+fn convert_yuv_to_rgba(
+    data: &[u8],
+    fmt: OutputFormat,
+) -> Result<DecodedFrame, (u64, u64, &'static str)> {
+    let cf_detail = fmt.color_format as u32 as u64;
+    let (y_plane_size, max_uv_row, max_uv_col) = validate_yuv_bounds(data.len(), fmt)?;
+    let out_w_u32 = u32::try_from(fmt.out_w).map_err(|_| {
+        (
+            h264_fallback::CODEC_ERROR,
+            cf_detail,
+            "output width exceeds u32",
+        )
+    })?;
+    let out_h_u32 = u32::try_from(fmt.out_h).map_err(|_| {
+        (
+            h264_fallback::CODEC_ERROR,
+            cf_detail,
+            "output height exceeds u32",
+        )
+    })?;
 
     let rgba_len = fmt
         .out_w
         .checked_mul(fmt.out_h)
         .and_then(|px| px.checked_mul(4))
-        .ok_or("RGBA allocation size overflow")?;
+        .ok_or((
+            h264_fallback::CODEC_ERROR,
+            cf_detail,
+            "RGBA allocation size overflow",
+        ))?;
     let row_bytes = fmt.out_w * 4;
 
-    match fmt.color_format {
-        COLOR_FORMAT_YUV420_SEMI_PLANAR => {
+    match fmt.layout {
+        YuvLayout::Nv12 => {
             let uv_offset = y_plane_size;
             let uv_needed = uv_offset
-                .checked_add(
-                    max_uv_row
-                        .checked_mul(fmt.stride)
-                        .ok_or("NV12 UV row offset overflow")?,
-                )
+                .checked_add(max_uv_row.checked_mul(fmt.stride).ok_or((
+                    h264_fallback::CODEC_ERROR,
+                    cf_detail,
+                    "NV12 UV row offset overflow",
+                ))?)
                 .and_then(|v| v.checked_add(max_uv_col.checked_mul(2)?))
                 .and_then(|v| v.checked_add(2))
-                .ok_or("NV12 UV bounds overflow")?;
+                .ok_or((
+                    h264_fallback::CODEC_ERROR,
+                    cf_detail,
+                    "NV12 UV bounds overflow",
+                ))?;
             if uv_needed > data.len() {
-                return Err("NV12 output buffer shorter than required UV plane");
+                return Err((
+                    h264_fallback::CODEC_ERROR,
+                    cf_detail,
+                    "NV12 output buffer shorter than required UV plane",
+                ));
             }
 
             let mut rgba = vec![0u8; rgba_len];
@@ -947,6 +1430,48 @@ fn convert_yuv_to_rgba(data: &[u8], fmt: OutputFormat) -> Result<DecodedFrame, &
                     dst_row[2] = clamp_u8((luma + 475 * u) >> 8);
                     dst_row[3] = 0xFF;
                     col = 1;
+                }
+
+                #[cfg(target_arch = "aarch64")]
+                {
+                    use std::arch::aarch64::{vld2_u8, vzip1_u8, vzip2_u8};
+                    while col + 16 <= fmt.out_w {
+                        let uv_idx = uv_row_start + (((fmt.crop_left + col) >> 1) << 1);
+                        // SAFETY: `(crop_left + col)` is even and `col + 16 <= out_w`, so
+                        // `data[uv_idx..uv_idx + 16]`, `y_row[col..col + 16]`, and
+                        // `dst_row[col * 4..col * 4 + 64]` are all in bounds.
+                        unsafe {
+                            let uv = vld2_u8(data.as_ptr().add(uv_idx));
+                            let u_lo = vzip1_u8(uv.0, uv.0);
+                            let v_lo = vzip1_u8(uv.1, uv.1);
+                            let u_hi = vzip2_u8(uv.0, uv.0);
+                            let v_hi = vzip2_u8(uv.1, uv.1);
+                            let y_p = y_row.as_ptr().add(col);
+                            let d_p = dst_row.as_mut_ptr().add(col * 4);
+                            convert_8px_yuv_to_rgba_neon(y_p, u_lo, v_lo, d_p);
+                            convert_8px_yuv_to_rgba_neon(y_p.add(8), u_hi, v_hi, d_p.add(32));
+                        }
+                        col += 16;
+                    }
+                    if col + 8 <= fmt.out_w {
+                        let uv_idx = uv_row_start + (((fmt.crop_left + col) >> 1) << 1);
+                        let mut uv_tmp = [0u8; 16];
+                        uv_tmp[..8].copy_from_slice(&data[uv_idx..uv_idx + 8]);
+                        // SAFETY: `uv_tmp` is 16 bytes; `y_row[col..col + 8]` has 8 bytes;
+                        // `dst_row[col * 4..col * 4 + 32]` has 32 bytes.
+                        unsafe {
+                            let uv = vld2_u8(uv_tmp.as_ptr());
+                            let u_lo = vzip1_u8(uv.0, uv.0);
+                            let v_lo = vzip1_u8(uv.1, uv.1);
+                            convert_8px_yuv_to_rgba_neon(
+                                y_row.as_ptr().add(col),
+                                u_lo,
+                                v_lo,
+                                dst_row.as_mut_ptr().add(col * 4),
+                            );
+                        }
+                        col += 8;
+                    }
                 }
 
                 while col + 1 < fmt.out_w {
@@ -987,30 +1512,46 @@ fn convert_yuv_to_rgba(data: &[u8], fmt: OutputFormat) -> Result<DecodedFrame, &
             }
             Ok(DecodedFrame::new(rgba, out_w_u32, out_h_u32))
         }
-        COLOR_FORMAT_YUV420_PLANAR => {
+        YuvLayout::I420 => {
             let u_stride = fmt.stride.div_ceil(2);
             let chroma_slice_height = fmt.slice_height.div_ceil(2);
-            let u_plane_size = u_stride
-                .checked_mul(chroma_slice_height)
-                .ok_or("I420 chroma plane size overflow")?;
+            let u_plane_size = u_stride.checked_mul(chroma_slice_height).ok_or((
+                h264_fallback::CODEC_ERROR,
+                cf_detail,
+                "I420 chroma plane size overflow",
+            ))?;
             let u_offset = y_plane_size;
-            let v_offset = u_offset
-                .checked_add(u_plane_size)
-                .ok_or("I420 V plane offset overflow")?;
+            let v_offset = u_offset.checked_add(u_plane_size).ok_or((
+                h264_fallback::CODEC_ERROR,
+                cf_detail,
+                "I420 V plane offset overflow",
+            ))?;
 
             let chroma_last = max_uv_row
                 .checked_mul(u_stride)
                 .and_then(|v| v.checked_add(max_uv_col))
                 .and_then(|v| v.checked_add(1))
-                .ok_or("I420 chroma bounds overflow")?;
-            let u_needed = u_offset
-                .checked_add(chroma_last)
-                .ok_or("I420 U bounds overflow")?;
-            let v_needed = v_offset
-                .checked_add(chroma_last)
-                .ok_or("I420 V bounds overflow")?;
+                .ok_or((
+                    h264_fallback::CODEC_ERROR,
+                    cf_detail,
+                    "I420 chroma bounds overflow",
+                ))?;
+            let u_needed = u_offset.checked_add(chroma_last).ok_or((
+                h264_fallback::CODEC_ERROR,
+                cf_detail,
+                "I420 U bounds overflow",
+            ))?;
+            let v_needed = v_offset.checked_add(chroma_last).ok_or((
+                h264_fallback::CODEC_ERROR,
+                cf_detail,
+                "I420 V bounds overflow",
+            ))?;
             if u_needed > v_offset || v_needed > data.len() {
-                return Err("I420 output buffer shorter than required chroma planes");
+                return Err((
+                    h264_fallback::CODEC_ERROR,
+                    cf_detail,
+                    "I420 output buffer shorter than required chroma planes",
+                ));
             }
 
             let mut rgba = vec![0u8; rgba_len];
@@ -1036,6 +1577,52 @@ fn convert_yuv_to_rgba(data: &[u8], fmt: OutputFormat) -> Result<DecodedFrame, &
                     col = 1;
                 }
 
+                #[cfg(target_arch = "aarch64")]
+                {
+                    use std::arch::aarch64::{vld1_u8, vzip1_u8, vzip2_u8};
+                    while col + 16 <= fmt.out_w {
+                        let c = (fmt.crop_left + col) >> 1;
+                        // SAFETY: `(crop_left + col)` is even and `col + 16 <= out_w`, so
+                        // `c + 7 <= max_uv_col`, giving 8 readable bytes in U and V rows,
+                        // 16 readable bytes in `y_row`, and 64 writable bytes in `dst_row`.
+                        unsafe {
+                            let u_vec = vld1_u8(data.as_ptr().add(u_row_start + c));
+                            let v_vec = vld1_u8(data.as_ptr().add(v_row_start + c));
+                            let u_lo = vzip1_u8(u_vec, u_vec);
+                            let v_lo = vzip1_u8(v_vec, v_vec);
+                            let u_hi = vzip2_u8(u_vec, u_vec);
+                            let v_hi = vzip2_u8(v_vec, v_vec);
+                            let y_p = y_row.as_ptr().add(col);
+                            let d_p = dst_row.as_mut_ptr().add(col * 4);
+                            convert_8px_yuv_to_rgba_neon(y_p, u_lo, v_lo, d_p);
+                            convert_8px_yuv_to_rgba_neon(y_p.add(8), u_hi, v_hi, d_p.add(32));
+                        }
+                        col += 16;
+                    }
+                    if col + 8 <= fmt.out_w {
+                        let c = (fmt.crop_left + col) >> 1;
+                        let mut u_tmp = [0u8; 8];
+                        let mut v_tmp = [0u8; 8];
+                        u_tmp[..4].copy_from_slice(&data[u_row_start + c..u_row_start + c + 4]);
+                        v_tmp[..4].copy_from_slice(&data[v_row_start + c..v_row_start + c + 4]);
+                        // SAFETY: `u_tmp`/`v_tmp` are 8 bytes; `y_row[col..col + 8]` has 8 bytes;
+                        // `dst_row[col * 4..col * 4 + 32]` has 32 bytes.
+                        unsafe {
+                            let u_vec = vld1_u8(u_tmp.as_ptr());
+                            let v_vec = vld1_u8(v_tmp.as_ptr());
+                            let u_lo = vzip1_u8(u_vec, u_vec);
+                            let v_lo = vzip1_u8(v_vec, v_vec);
+                            convert_8px_yuv_to_rgba_neon(
+                                y_row.as_ptr().add(col),
+                                u_lo,
+                                v_lo,
+                                dst_row.as_mut_ptr().add(col * 4),
+                            );
+                        }
+                        col += 8;
+                    }
+                }
+
                 while col + 1 < fmt.out_w {
                     let c = (fmt.crop_left + col) >> 1;
                     let u = i32::from(data[u_row_start + c]) - 128;
@@ -1074,8 +1661,184 @@ fn convert_yuv_to_rgba(data: &[u8], fmt: OutputFormat) -> Result<DecodedFrame, &
             }
             Ok(DecodedFrame::new(rgba, out_w_u32, out_h_u32))
         }
-        _ => Err("unsupported MediaCodec color format"),
     }
+}
+
+fn deinterleave_nv12_row(src_uv: &[u8], dst_u: &mut [u8], dst_v: &mut [u8]) {
+    debug_assert_eq!(dst_u.len(), dst_v.len());
+    debug_assert_eq!(src_uv.len(), dst_u.len() * 2);
+    let n = dst_u.len();
+    let mut i = 0usize;
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{vld2q_u8, vst1q_u8};
+        let src_ptr = src_uv.as_ptr();
+        let u_ptr = dst_u.as_mut_ptr();
+        let v_ptr = dst_v.as_mut_ptr();
+        while i + 16 <= n {
+            // SAFETY: `i + 16 <= n`, so `src_ptr.add(i * 2)` has 32 readable bytes
+            // and `u_ptr.add(i)` / `v_ptr.add(i)` each have 16 writable bytes.
+            unsafe {
+                let uv = vld2q_u8(src_ptr.add(i * 2));
+                vst1q_u8(u_ptr.add(i), uv.0);
+                vst1q_u8(v_ptr.add(i), uv.1);
+            }
+            i += 16;
+        }
+    }
+
+    while i < n {
+        dst_u[i] = src_uv[i * 2];
+        dst_v[i] = src_uv[i * 2 + 1];
+        i += 1;
+    }
+}
+
+/// Extracts cropped tightly-packed Y, U, and V planes from a MediaCodec NV12 or I420 buffer
+/// into a [`Yuv420Frame`] for `HighQuality` / AVC444 recombination.
+fn convert_yuv_to_yuv420_frame(
+    data: &[u8],
+    fmt: OutputFormat,
+) -> Result<Yuv420Frame, (u64, u64, &'static str)> {
+    let cf_detail = fmt.color_format as u32 as u64;
+    let (y_plane_size, max_uv_row, max_uv_col) = validate_yuv_bounds(data.len(), fmt)?;
+    let out_w_u16 = u16::try_from(fmt.out_w).map_err(|_| {
+        (
+            h264_fallback::CODEC_ERROR,
+            cf_detail,
+            "output width exceeds u16",
+        )
+    })?;
+    let out_h_u16 = u16::try_from(fmt.out_h).map_err(|_| {
+        (
+            h264_fallback::CODEC_ERROR,
+            cf_detail,
+            "output height exceeds u16",
+        )
+    })?;
+
+    let luma_len = fmt.out_w.checked_mul(fmt.out_h).ok_or((
+        h264_fallback::CODEC_ERROR,
+        cf_detail,
+        "Yuv420Frame luma allocation overflow",
+    ))?;
+    let chroma_w = fmt.out_w.div_ceil(2);
+    let chroma_h = fmt.out_h.div_ceil(2);
+    let chroma_len = chroma_w.checked_mul(chroma_h).ok_or((
+        h264_fallback::CODEC_ERROR,
+        cf_detail,
+        "Yuv420Frame chroma allocation overflow",
+    ))?;
+
+    let mut y = Vec::with_capacity(luma_len);
+    if fmt.crop_left == 0 && fmt.stride == fmt.out_w {
+        let start = fmt.crop_top * fmt.stride;
+        y.extend_from_slice(&data[start..start + luma_len]);
+    } else {
+        for row in 0..fmt.out_h {
+            let y_start = (fmt.crop_top + row) * fmt.stride + fmt.crop_left;
+            y.extend_from_slice(&data[y_start..y_start + fmt.out_w]);
+        }
+    }
+
+    let src_cx = fmt.crop_left >> 1;
+    let src_cy0 = fmt.crop_top >> 1;
+
+    let (u, v) = match fmt.layout {
+        YuvLayout::Nv12 => {
+            let uv_offset = y_plane_size;
+            let uv_needed = uv_offset
+                .checked_add(max_uv_row.checked_mul(fmt.stride).ok_or((
+                    h264_fallback::CODEC_ERROR,
+                    cf_detail,
+                    "NV12 UV row offset overflow",
+                ))?)
+                .and_then(|v| v.checked_add(max_uv_col.checked_mul(2)?))
+                .and_then(|v| v.checked_add(2))
+                .ok_or((
+                    h264_fallback::CODEC_ERROR,
+                    cf_detail,
+                    "NV12 UV bounds overflow",
+                ))?;
+            if uv_needed > data.len() {
+                return Err((
+                    h264_fallback::CODEC_ERROR,
+                    cf_detail,
+                    "NV12 output buffer shorter than required UV plane",
+                ));
+            }
+
+            let mut u = vec![0u8; chroma_len];
+            let mut v = vec![0u8; chroma_len];
+            for cy in 0..chroma_h {
+                let uv_row_start = uv_offset + (src_cy0 + cy) * fmt.stride + src_cx * 2;
+                let src_uv = &data[uv_row_start..uv_row_start + chroma_w * 2];
+                let dst_u = &mut u[cy * chroma_w..(cy + 1) * chroma_w];
+                let dst_v = &mut v[cy * chroma_w..(cy + 1) * chroma_w];
+                deinterleave_nv12_row(src_uv, dst_u, dst_v);
+            }
+            (u, v)
+        }
+        YuvLayout::I420 => {
+            let u_stride = fmt.stride.div_ceil(2);
+            let chroma_slice_height = fmt.slice_height.div_ceil(2);
+            let u_plane_size = u_stride.checked_mul(chroma_slice_height).ok_or((
+                h264_fallback::CODEC_ERROR,
+                cf_detail,
+                "I420 chroma plane size overflow",
+            ))?;
+            let u_offset = y_plane_size;
+            let v_offset = u_offset.checked_add(u_plane_size).ok_or((
+                h264_fallback::CODEC_ERROR,
+                cf_detail,
+                "I420 V plane offset overflow",
+            ))?;
+            let chroma_last = max_uv_row
+                .checked_mul(u_stride)
+                .and_then(|v| v.checked_add(max_uv_col))
+                .and_then(|v| v.checked_add(1))
+                .ok_or((
+                    h264_fallback::CODEC_ERROR,
+                    cf_detail,
+                    "I420 chroma bounds overflow",
+                ))?;
+            let u_needed = u_offset.checked_add(chroma_last).ok_or((
+                h264_fallback::CODEC_ERROR,
+                cf_detail,
+                "I420 U bounds overflow",
+            ))?;
+            let v_needed = v_offset.checked_add(chroma_last).ok_or((
+                h264_fallback::CODEC_ERROR,
+                cf_detail,
+                "I420 V bounds overflow",
+            ))?;
+            if u_needed > v_offset || v_needed > data.len() {
+                return Err((
+                    h264_fallback::CODEC_ERROR,
+                    cf_detail,
+                    "I420 output buffer shorter than required chroma planes",
+                ));
+            }
+
+            let mut u = Vec::with_capacity(chroma_len);
+            let mut v = Vec::with_capacity(chroma_len);
+            for cy in 0..chroma_h {
+                let row_off = (src_cy0 + cy) * u_stride + src_cx;
+                u.extend_from_slice(&data[u_offset + row_off..u_offset + row_off + chroma_w]);
+                v.extend_from_slice(&data[v_offset + row_off..v_offset + row_off + chroma_w]);
+            }
+            (u, v)
+        }
+    };
+
+    Yuv420Frame::new(out_w_u16, out_h_u16, y, fmt.out_w, u, v, chroma_w).map_err(|_| {
+        (
+            h264_fallback::CODEC_ERROR,
+            cf_detail,
+            "failed to construct Yuv420Frame",
+        )
+    })
 }
 
 // ============================================================================
@@ -1415,15 +2178,30 @@ mod tests {
     }
 
     #[test]
+    fn codec_name_and_color_format_classification() {
+        assert!(is_platform_software_codec_name("c2.android.avc.decoder"));
+        assert!(is_platform_software_codec_name("OMX.google.h264.decoder"));
+        assert!(!is_platform_software_codec_name("c2.qti.avc.decoder"));
+        assert!(!is_platform_software_codec_name("OMX.qcom.video.decoder.avc"));
+
+        assert_eq!(classify_color_format(21), Some(YuvLayout::Nv12));
+        assert_eq!(classify_color_format(39), Some(YuvLayout::Nv12));
+        assert_eq!(classify_color_format(0x7FA3_0C06), Some(YuvLayout::Nv12));
+        assert_eq!(classify_color_format(0x7FA3_0C09), Some(YuvLayout::Nv12));
+        assert_eq!(classify_color_format(0x7F42_0888), Some(YuvLayout::Nv12));
+        assert_eq!(classify_color_format(19), Some(YuvLayout::I420));
+        assert_eq!(classify_color_format(20), Some(YuvLayout::I420));
+        assert_eq!(classify_color_format(0x7FA3_0C04), None);
+    }
+
+    #[test]
     fn nv12_and_i420_conversion_match_bt709_full_range_and_crop() {
         // 4x4 padded stride=4, slice_height=4, cropped to 2x2 at (1, 1).
         let mut nv12 = vec![0u8; 4 * 4 + 4 * 2];
-        // Set Y values at (1,1)=100, (2,1)=200, (1,2)=50, (2,2)=150.
         nv12[1 * 4 + 1] = 100;
         nv12[1 * 4 + 2] = 200;
         nv12[2 * 4 + 1] = 50;
         nv12[2 * 4 + 2] = 150;
-        // Chroma (0,0) -> U=128, V=128 (neutral); (1,0) -> U=128, V=228; (0,1) -> U=228, V=128; (1,1) -> U=128, V=128
         nv12[16] = 128;
         nv12[17] = 128;
         nv12[18] = 128;
@@ -1435,6 +2213,7 @@ mod tests {
 
         let fmt_nv12 = OutputFormat {
             color_format: COLOR_FORMAT_YUV420_SEMI_PLANAR,
+            layout: YuvLayout::Nv12,
             stride: 4,
             slice_height: 4,
             crop_left: 1,
@@ -1448,12 +2227,10 @@ mod tests {
         // Build equivalent I420 buffer.
         let mut i420 = vec![0u8; 4 * 4 + 2 * 2 + 2 * 2];
         i420[..16].copy_from_slice(&nv12[..16]);
-        // U plane
         i420[16] = 128;
         i420[17] = 128;
         i420[18] = 228;
         i420[19] = 128;
-        // V plane
         i420[20] = 128;
         i420[21] = 228;
         i420[22] = 128;
@@ -1461,11 +2238,70 @@ mod tests {
 
         let fmt_i420 = OutputFormat {
             color_format: COLOR_FORMAT_YUV420_PLANAR,
+            layout: YuvLayout::I420,
             ..fmt_nv12
         };
         let frame_i420 = convert_yuv_to_rgba(&i420, fmt_i420).expect("I420 conversion");
         assert_eq!(frame_nv12.data(), frame_i420.data());
-        // Pixel (0,0) -> Y=100, U=128, V=128 -> RGBA(100, 100, 100, 255)
         assert_eq!(&frame_nv12.data()[0..4], &[100, 100, 100, 255]);
+    }
+
+    #[test]
+    fn wide_nv12_and_i420_rgba_and_yuv420_frame_match() {
+        // 40x4 padded buffer, cropped to 36x4 at (2, 0) to exercise 16px/8px NEON + scalar tails
+        // and 16-pair NV12 deinterleave + tail.
+        let stride = 40usize;
+        let slice_h = 4usize;
+        let out_w = 36usize;
+        let out_h = 4usize;
+        let crop_left = 2usize;
+
+        let mut nv12 = vec![0u8; stride * slice_h + stride * (slice_h / 2)];
+        let mut i420 = vec![0u8; stride * slice_h + (stride / 2) * (slice_h / 2) * 2];
+        for r in 0..slice_h {
+            for c in 0..stride {
+                let y = ((r * 37 + c * 7) % 256) as u8;
+                nv12[r * stride + c] = y;
+                i420[r * stride + c] = y;
+            }
+        }
+        let u_stride = stride / 2;
+        let uv_off = stride * slice_h;
+        let v_off = uv_off + u_stride * (slice_h / 2);
+        for cr in 0..(slice_h / 2) {
+            for cc in 0..u_stride {
+                let u = ((cr * 53 + cc * 13 + 17) % 256) as u8;
+                let v = ((cr * 29 + cc * 19 + 201) % 256) as u8;
+                nv12[uv_off + cr * stride + cc * 2] = u;
+                nv12[uv_off + cr * stride + cc * 2 + 1] = v;
+                i420[uv_off + cr * u_stride + cc] = u;
+                i420[v_off + cr * u_stride + cc] = v;
+            }
+        }
+
+        let fmt_nv12 = OutputFormat {
+            color_format: COLOR_FORMAT_YUV420_SEMI_PLANAR,
+            layout: YuvLayout::Nv12,
+            stride,
+            slice_height: slice_h,
+            crop_left,
+            crop_top: 0,
+            out_w,
+            out_h,
+        };
+        let fmt_i420 = OutputFormat {
+            color_format: COLOR_FORMAT_YUV420_PLANAR,
+            layout: YuvLayout::I420,
+            ..fmt_nv12
+        };
+
+        let rgba_nv12 = convert_yuv_to_rgba(&nv12, fmt_nv12).expect("NV12 RGBA");
+        let rgba_i420 = convert_yuv_to_rgba(&i420, fmt_i420).expect("I420 RGBA");
+        assert_eq!(rgba_nv12.data(), rgba_i420.data());
+
+        let yuv_nv12 = convert_yuv_to_yuv420_frame(&nv12, fmt_nv12).expect("NV12 Yuv420Frame");
+        let yuv_i420 = convert_yuv_to_yuv420_frame(&i420, fmt_i420).expect("I420 Yuv420Frame");
+        assert_eq!(yuv_nv12.to_rgba().data(), rgba_nv12.data());
+        assert_eq!(yuv_i420.to_rgba().data(), rgba_nv12.data());
     }
 }

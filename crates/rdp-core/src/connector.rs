@@ -121,10 +121,25 @@ impl GraphicsPipelineHandler for AerEgfxHandler {
 struct AerH264Decoder {
     inner: Box<dyn H264Decoder>,
     yuv420: bool,
+    report_bundled_sw: bool,
+    bundled_sw_fallback: Option<(u64, u64)>,
+}
+
+impl AerH264Decoder {
+    fn report_backend_if_bundled(&self) {
+        if self.report_bundled_sw {
+            if let Some((reason, detail)) = self.bundled_sw_fallback {
+                crate::stats::record_h264_fallback(reason, detail);
+            } else {
+                crate::stats::record_h264_backend(crate::stats::h264_backend::BUNDLED_SOFTWARE);
+            }
+        }
+    }
 }
 
 impl H264Decoder for AerH264Decoder {
     fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+        self.report_backend_if_bundled();
         let started = Instant::now();
         let frame = self.inner.decode(data);
         crate::stats::record_h264_decode(started.elapsed());
@@ -132,6 +147,7 @@ impl H264Decoder for AerH264Decoder {
     }
 
     fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
+        self.report_backend_if_bundled();
         let started = Instant::now();
         let picture = self.inner.decode_yuv420(data);
         crate::stats::record_h264_decode(started.elapsed());
@@ -154,12 +170,23 @@ impl H264Decoder for AerH264Decoder {
 fn create_h264_decoder(bandwidth_mode: BandwidthMode) -> Option<Box<dyn H264Decoder>> {
     let yuv420 = matches!(bandwidth_mode, BandwidthMode::HighQuality);
     if let Some(inner) = create_platform_h264_decoder(bandwidth_mode) {
-        return Some(Box::new(AerH264Decoder { inner, yuv420 }));
+        return Some(Box::new(AerH264Decoder {
+            inner,
+            yuv420,
+            report_bundled_sw: false,
+            bundled_sw_fallback: None,
+        }));
     }
+    let reason = crate::stats::session_stat(crate::stats::stat::H264_FALLBACK_REASON);
+    let detail = crate::stats::session_stat(crate::stats::stat::H264_DETAIL);
+    let bundled_sw_fallback =
+        (reason != crate::stats::h264_fallback::NONE).then_some((reason, detail));
     match OpenH264Decoder::new() {
         Ok(inner) => Some(Box::new(AerH264Decoder {
             inner: Box::new(inner),
             yuv420,
+            report_bundled_sw: true,
+            bundled_sw_fallback,
         })),
         Err(err) => {
             warn!(error = %err, "failed to initialize bundled OpenH264 decoder");
